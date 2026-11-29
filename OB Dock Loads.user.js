@@ -2,8 +2,8 @@
 // ==UserScript==
 // @name         OB FCLM Report
 // @namespace    http://tampermonkey.net/
-// @version      4.0
-// @description  v4.0: Footer por secciones (Seguimiento, Managers, Staffing, Herramientas), ZoneRa, Impresión STKS, botón Consolidation en Pick e indicador de turno automático
+// @version      4.1
+// @description  v4.1: Configuración horizontal con pestañas y tarjetas por sección (Plan, JPH/UPH y metas, Turno y breaks, Refresh y semáforo)
 // @author       Jorge Gomez (Jrgmz)
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=QYY7*
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=TLC1*
@@ -18,7 +18,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '4.0';
+    const SCRIPT_VERSION = '4.1';
 
     const CURRENT_WH = new URLSearchParams(window.location.search).get('warehouseId') || '';
 
@@ -1476,6 +1476,14 @@
             '.obpt-bar{height:3px;border-radius:3px;background:rgba(255,255,255,0.07);margin:4px auto 0;width:58px;overflow:hidden;}' +
             '.obpt-bar b{display:block;height:100%;border-radius:3px;transition:width .5s ease;}' +
             '.obpt-fg{background:#30d158;} .obpt-fy{background:#ff9f0a;} .obpt-fr{background:#ff453a;} .obpt-fn{background:#636366;}' +
+            '.obcfg-card{background:rgba(255,255,255,0.045);border:1px solid rgba(255,255,255,0.08);border-radius:14px;padding:10px 12px;display:flex;flex-direction:column;gap:2px;min-width:0;}' +
+            '.obcfg-ct{display:flex;align-items:center;gap:8px;font-size:11px;font-weight:800;letter-spacing:1px;text-transform:uppercase;color:#f5f5f7;padding-bottom:7px;margin-bottom:3px;border-bottom:2px solid var(--cc);}' +
+            '.obcfg-ci{width:22px;height:22px;border-radius:7px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;background:rgba(255,255,255,0.08);}' +
+            '.obcfg-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid rgba(255,255,255,0.05);}' +
+            '.obcfg-row:last-child{border-bottom:none;}' +
+            '.obcfg-lb{font-size:11px;font-weight:600;color:#f5f5f7;}' +
+            '.obcfg-un{color:#8e8e93;font-weight:500;font-size:10px;}' +
+            '.obcfg-flat{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px;}' +
             '.obpt-dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:1px;}' +
             '.obpt-dot.on{animation:obptPulse 1.8s ease-in-out infinite;}' +
             '@keyframes obptPulse{0%{box-shadow:0 0 0 0 rgba(48,209,88,0.65);}70%{box-shadow:0 0 0 6px rgba(48,209,88,0);}100%{box-shadow:0 0 0 0 rgba(48,209,88,0);}}' +
@@ -1798,45 +1806,59 @@
     }
 
     // ---------- integración con ⚙️ Configuración del OB ----------
-    function ptSettingsHTML() {
+    // Devuelve un objeto con las tarjetas de configuración agrupadas: { plan, turno, refresh, breaks }
+    function ptSettingsParts() {
         const plan = ptCargarPlan(), cfg = ptCargarConfig();
-        const sec = function(t, c) { return '<div style="margin-bottom:12px;"><div style="color:' + (c || '#8e8e93') + ';font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:1px;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.08);margin-bottom:6px;">' + t + '</div>'; };
+        const card = function(ico, titulo, color, cuerpo, extra) {
+            return '<div class="obcfg-card"' + (extra || '') + '><div class="obcfg-ct" style="--cc:' + (color || '#0a84ff') + ';"><span class="obcfg-ci">' + ico + '</span>' + titulo + '</div>' + cuerpo + '</div>';
+        };
         const inp = 'background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.10);border-radius:8px;color:#f5f5f7;padding:4px 7px;font-size:11px;text-align:center;font-family:inherit;color-scheme:dark;';
-        const fila = function(lbl, ctrl) { return '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid rgba(255,255,255,0.05);"><span style="font-size:11px;font-weight:600;">' + lbl + '</span>' + ctrl + '</div>'; };
+        const fila = function(lbl, ctrl) { return '<div class="obcfg-row"><span class="obcfg-lb">' + lbl + '</span>' + ctrl + '</div>'; };
         const hm = function(o) { return ptPad(o.h) + ':' + ptPad(o.m); };
-        let h = '';
+        const out = { plan: '', turno: '', refresh: '', breaks: '' };
+
         Object.keys(PT.nodos).forEach(function(nk) {
-            h += sec('Avance al Plan \u00B7 ' + nk, nk === 'TLC1' ? '#0073bb' : '#7b2d8b');
+            let c = '';
             PT.nodos[nk].flujos.forEach(function(f) {
                 const v = plan[nk] && plan[nk][f.id] ? plan[nk][f.id] : '';
-                h += fila(f.label + ' <span style="color:#8e8e93;font-weight:500;">(' + (f.unidad || 'units') + ')</span>', '<input type="number" min="0" step="1" data-pt-plan="' + nk + ':' + f.id + '" value="' + v + '" placeholder="Plan" style="width:90px;' + inp + '">');
+                c += fila(f.label + ' <span class="obcfg-un">(' + (f.unidad || 'units') + ')</span>', '<input type="number" min="0" step="1" data-pt-plan="' + nk + ':' + f.id + '" value="' + v + '" placeholder="Plan" style="width:90px;' + inp + '">');
             });
-            h += '</div>';
+            out.plan += card('\uD83D\uDCC8', 'Plan del turno \u00B7 ' + nk, nk === 'TLC1' ? '#0073bb' : '#7b2d8b', c);
         });
-        h += sec('Turno');
-        h += fila('Detecci\u00F3n autom\u00E1tica', '<input type="checkbox" id="obpt-auto" ' + (!cfg.turnoManual ? 'checked' : '') + ' style="width:16px;height:16px;accent-color:#0a84ff;cursor:pointer;">');
-        h += '<div id="obpt-manual" style="' + (cfg.turnoManual ? '' : 'display:none;') + '">';
-        h += fila('Tipo de turno', '<select id="obpt-tipo" style="' + inp + '"><option value="day"' + (cfg.manualTurnoTipo === 'day' ? ' selected' : '') + '>Day Shift</option><option value="night"' + (cfg.manualTurnoTipo === 'night' ? ' selected' : '') + '>Night Shift</option></select>');
-        h += fila('Inicio', '<input type="datetime-local" id="obpt-ini" value="' + (cfg.manualInicio || '') + '" style="' + inp + '">');
-        h += fila('Fin', '<input type="datetime-local" id="obpt-fin" value="' + (cfg.manualFin || '') + '" style="' + inp + '">');
-        h += '</div></div>';
-        h += sec('Auto-refresh y sem\u00E1foro');
+
+        let t = fila('Detecci\u00F3n autom\u00E1tica', '<input type="checkbox" id="obpt-auto" ' + (!cfg.turnoManual ? 'checked' : '') + ' style="width:16px;height:16px;accent-color:#0a84ff;cursor:pointer;">');
+        t += '<div id="obpt-manual" style="' + (cfg.turnoManual ? '' : 'display:none;') + '">';
+        t += fila('Tipo de turno', '<select id="obpt-tipo" style="' + inp + '"><option value="day"' + (cfg.manualTurnoTipo === 'day' ? ' selected' : '') + '>Day Shift</option><option value="night"' + (cfg.manualTurnoTipo === 'night' ? ' selected' : '') + '>Night Shift</option></select>');
+        t += fila('Inicio', '<input type="datetime-local" id="obpt-ini" value="' + (cfg.manualInicio || '') + '" style="' + inp + '">');
+        t += fila('Fin', '<input type="datetime-local" id="obpt-fin" value="' + (cfg.manualFin || '') + '" style="' + inp + '">');
+        t += '</div>';
+        out.turno = card('\uD83D\uDD52', 'Turno', '#0a84ff', t);
+
         const ar = arLoad();
-        h += fila('Auto-refresh (todo el tamper)', '<input type="checkbox" id="obpt-ar-on" ' + (ar.on ? 'checked' : '') + ' style="width:16px;height:16px;accent-color:#0a84ff;cursor:pointer;">');
-        h += fila('Actualizar cada (minutos)', '<span style="display:flex;align-items:center;gap:6px;"><input type="number" id="obpt-ar-min" min="1" max="240" step="1" value="' + ar.minutes + '" style="width:70px;' + inp + '"><span style="color:#8e8e93;font-size:10px;">min</span></span>');
-        h += fila('<span style="color:#30d158;">\u25CF</span> Verde \u2265 (% del esperado)', '<input type="number" id="obpt-verde" min="1" max="200" value="' + PT.semaforo.verde + '" style="width:70px;' + inp + '">');
-        h += fila('<span style="color:#ff9f0a;">\u25CF</span> Amarillo \u2265 (% del esperado)', '<input type="number" id="obpt-amarillo" min="1" max="200" value="' + PT.semaforo.amarillo + '" style="width:70px;' + inp + '">');
-        h += '</div>';
+        let r = fila('Auto-refresh (todo el tamper)', '<input type="checkbox" id="obpt-ar-on" ' + (ar.on ? 'checked' : '') + ' style="width:16px;height:16px;accent-color:#0a84ff;cursor:pointer;">');
+        r += fila('Actualizar cada', '<span style="display:flex;align-items:center;gap:6px;"><input type="number" id="obpt-ar-min" min="1" max="240" step="1" value="' + ar.minutes + '" style="width:64px;' + inp + '"><span class="obcfg-un">min</span></span>');
+        out.refresh = card('\uD83D\uDD04', 'Auto-refresh', '#30d158', r);
+
+        let sm = fila('<span style="color:#30d158;">\u25CF</span> Verde \u2265 (% del esperado)', '<input type="number" id="obpt-verde" min="1" max="200" value="' + PT.semaforo.verde + '" style="width:64px;' + inp + '">');
+        sm += fila('<span style="color:#ff9f0a;">\u25CF</span> Amarillo \u2265 (% del esperado)', '<input type="number" id="obpt-amarillo" min="1" max="200" value="' + PT.semaforo.amarillo + '" style="width:64px;' + inp + '">');
+        out.refresh += card('\uD83D\uDEA6', 'Sem\u00E1foro', '#ff9f0a', sm);
+
         ['night', 'day'].forEach(function(k) {
-            const b = PT.turnos[k].breaks;
-            h += sec('Breaks \u00B7 ' + PT.turnos[k].nombre);
+            const b = PT.turnos[k].breaks; let c = '';
             [0, 1].forEach(function(i) {
-                h += fila('Break ' + (i + 1), '<span style="display:flex;gap:6px;align-items:center;"><input type="time" id="obpt-' + k + '-b' + i + '-ini" value="' + hm(b[i].inicio) + '" style="' + inp + '"><span style="color:#8e8e93;">\u2192</span><input type="time" id="obpt-' + k + '-b' + i + '-fin" value="' + hm(b[i].fin) + '" style="' + inp + '"></span>');
+                c += fila('Break ' + (i + 1), '<span style="display:flex;gap:6px;align-items:center;"><input type="time" id="obpt-' + k + '-b' + i + '-ini" value="' + hm(b[i].inicio) + '" style="' + inp + '"><span style="color:#8e8e93;">\u2192</span><input type="time" id="obpt-' + k + '-b' + i + '-fin" value="' + hm(b[i].fin) + '" style="' + inp + '"></span>');
             });
-            h += '</div>';
+            out.breaks += card(k === 'night' ? '\uD83C\uDF19' : '\u2600\uFE0F', 'Breaks \u00B7 ' + PT.turnos[k].nombre, k === 'night' ? '#5e5ce6' : '#ff9f0a', c);
         });
-        return h;
+        return out;
     }
+
+    // Compatibilidad: HTML plano de todo el tracker (lo usa el editor ✎ del panel)
+    function ptSettingsHTML() {
+        const q = ptSettingsParts();
+        return '<div class="obcfg-flat">' + q.plan + q.turno + q.refresh + q.breaks + '</div>';
+    }
+
     function ptBindSettings(ov) {
         const auto = ov.querySelector('#obpt-auto'), box = ov.querySelector('#obpt-manual');
         if (auto && box) auto.addEventListener('change', function() { box.style.display = auto.checked ? 'none' : ''; });
@@ -1980,43 +2002,39 @@
 
     // ============= CENTRALIZED SETTINGS PANEL =============
     function openSettingsPanel() {
+        ptInjectStyles();
         const existing = document.getElementById('fclm-settings-overlay');
         if (existing) existing.remove();
 
         const overlay = document.createElement('div');
         overlay.id = 'fclm-settings-overlay';
-        overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.45);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);z-index:100000;display:flex;align-items:center;justify-content:center;';
+        overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);z-index:100000;display:flex;align-items:center;justify-content:center;padding:16px;';
 
         const modal = document.createElement('div');
-        modal.style.cssText = 'background:rgba(10,10,12,0.97);border:1px solid rgba(255,255,255,0.10);border-radius:16px;padding:18px;width:480px;max-height:80vh;overflow-y:auto;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;box-shadow:0 24px 60px rgba(0,0,0,0.55);';
+        modal.style.cssText = 'background:rgba(10,10,12,0.97);border:1px solid rgba(255,255,255,0.10);border-radius:18px;width:min(1180px,96vw);height:min(640px,90vh);display:flex;flex-direction:column;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;box-shadow:0 30px 80px rgba(0,0,0,0.6);overflow:hidden;';
 
-        // Build config sections
+        // JPH / UPH y objetivos (misma lógica y mismas claves de siempre)
         const allConfigs = [
-            { wh: 'TLC1', title: 'JPH / UPH (TLC1)', items: [
+            { wh: 'TLC1', ico: '\u26A1', title: 'JPH / UPH \u00B7 TLC1', items: [
                 { label: 'RC Sort UPH', key: 'fclm_jph_tlc1_rc_sort', defaultVal: 220, type: 'single' },
                 { label: 'TO Palletize JPH', key: 'fclm_jph_tlc1_transfer_out', defaultVal: 55, type: 'single' },
                 { label: 'TO RWC JPH', key: 'fclm_jph_tlc1_to_rwc', defaultVal: 60, type: 'single' }
             ]},
-            { wh: 'QYY7', title: 'Objetivo de rate · Productividad (QYY7)', items: [
-                { label: 'Outbound (DA) – rate objetivo', key: 'fclm_target_qyy7_da', defaultVal: 141, type: 'single' },
-                { label: 'Throughput – rate objetivo', key: 'fclm_target_qyy7_throughput', defaultVal: 131, type: 'single' }
-            ]},
-            { wh: 'QYY7', title: 'JPH (QYY7)', items: [
+            { wh: 'QYY7', ico: '\u26A1', title: 'JPH \u00B7 QYY7', items: [
                 { label: 'Transfer Out Pick', key: 'fclm_jph_qyy7_to_pick', defaultVal: 60, type: 'single' },
                 { label: 'Transfer Out (TO Palletize)', key: 'fclm_jph_qyy7_transfer_out', defaultVal: 60, type: 'single' }
+            ]},
+            { wh: 'QYY7', ico: '\uD83C\uDFAF', title: 'Objetivo de rate \u00B7 Productividad QYY7', items: [
+                { label: 'Outbound (DA) \u2013 rate objetivo', key: 'fclm_target_qyy7_da', defaultVal: 141, type: 'single' },
+                { label: 'Throughput \u2013 rate objetivo', key: 'fclm_target_qyy7_throughput', defaultVal: 131, type: 'single' }
             ]}
         ];
 
-        let html = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;"><span style="font-weight:600;font-size:15px;color:#f5f5f7;">\u2699\uFE0F Configuraci\u00F3n de JPH/UPH</span><span id="fclm-settings-close" style="cursor:pointer;font-size:20px;color:#8e8e93;transition:color 0.2s;">\u2715</span></div>';
-
-        allConfigs.forEach(section => {
+        function jphCard(section) {
             const whColor = section.wh === 'TLC1' ? '#0073bb' : '#7b2d8b';
-            html += '<div style="margin-bottom:12px;"><div style="color:' + whColor + ';font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:1px;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.08);margin-bottom:6px;">' + section.title + '</div>';
-
+            let c = '<div class="obcfg-card"><div class="obcfg-ct" style="--cc:' + whColor + ';"><span class="obcfg-ci">' + section.ico + '</span>' + section.title + '</div>';
             section.items.forEach(item => {
-                let currentVal = '';
-                let isManual = false;
-
+                let currentVal = '', isManual = false;
                 if (item.type === 'single') {
                     const saved = localStorage.getItem(item.key);
                     currentVal = saved || item.defaultVal || '';
@@ -2026,27 +2044,61 @@
                     isManual = saved.mode === 'manual';
                     currentVal = (saved.plans && saved.plans[item.subKey] != null) ? saved.plans[item.subKey] : (item.defaultVal || '');
                 }
-
                 const inputId = 'fclm-cfg-' + item.key.replace(/[^a-zA-Z0-9]/g, '') + '-' + (item.subKey || '').replace(/[^a-zA-Z0-9]/g, '');
-
-                html += '<div style="display:flex;align-items:center;justify-content:space-between;padding:5px 0;border-bottom:1px solid rgba(255,255,255,0.06);">';
-                html += '<span style="font-size:11px;font-weight:600;flex:1;">' + item.label + '</span>';
-                html += '<div style="display:flex;align-items:center;gap:6px;">';
-                html += '<label style="display:flex;align-items:center;gap:3px;font-size:9px;color:' + (isManual ? '#8e8e93' : '#f5f5f7') + ';cursor:pointer;"><input type="radio" name="mode-' + inputId + '" value="auto" ' + (!isManual ? 'checked' : '') + ' class="fclm-cfg-mode" data-input="' + inputId + '" style="accent-color:#0a84ff;width:12px;height:12px;" />Auto</label>';
-                html += '<label style="display:flex;align-items:center;gap:3px;font-size:9px;color:' + (isManual ? '#f5f5f7' : '#8e8e93') + ';cursor:pointer;"><input type="radio" name="mode-' + inputId + '" value="manual" ' + (isManual ? 'checked' : '') + ' class="fclm-cfg-mode" data-input="' + inputId + '" style="accent-color:#0a84ff;width:12px;height:12px;" />Manual</label>';
-                html += '<input type="number" id="' + inputId + '" value="' + currentVal + '" data-key="' + item.key + '" data-subkey="' + (item.subKey || '') + '" data-type="' + item.type + '" data-default="' + (item.defaultVal || '') + '" style="width:65px;background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.10);border-radius:8px;color:#f5f5f7;padding:4px 7px;font-size:11px;text-align:center;' + (!isManual ? 'opacity:0.3;pointer-events:none;' : '') + '" />';
-                html += '</div></div>';
+                c += '<div class="obcfg-row">';
+                c += '<span class="obcfg-lb">' + item.label + '</span>';
+                c += '<div style="display:flex;align-items:center;gap:6px;">';
+                c += '<label style="display:flex;align-items:center;gap:3px;font-size:9px;color:' + (isManual ? '#8e8e93' : '#f5f5f7') + ';cursor:pointer;"><input type="radio" name="mode-' + inputId + '" value="auto" ' + (!isManual ? 'checked' : '') + ' class="fclm-cfg-mode" data-input="' + inputId + '" style="accent-color:#0a84ff;width:12px;height:12px;" />Auto</label>';
+                c += '<label style="display:flex;align-items:center;gap:3px;font-size:9px;color:' + (isManual ? '#f5f5f7' : '#8e8e93') + ';cursor:pointer;"><input type="radio" name="mode-' + inputId + '" value="manual" ' + (isManual ? 'checked' : '') + ' class="fclm-cfg-mode" data-input="' + inputId + '" style="accent-color:#0a84ff;width:12px;height:12px;" />Manual</label>';
+                c += '<input type="number" id="' + inputId + '" value="' + currentVal + '" data-key="' + item.key + '" data-subkey="' + (item.subKey || '') + '" data-type="' + item.type + '" data-default="' + (item.defaultVal || '') + '" style="width:62px;background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.10);border-radius:8px;color:#f5f5f7;padding:4px 7px;font-size:11px;text-align:center;' + (!isManual ? 'opacity:0.3;pointer-events:none;' : '') + '" />';
+                c += '</div></div>';
             });
+            return c + '</div>';
+        }
 
-            html += '</div>';
+        const parts = ptSettingsParts();
+        const tabs = [
+            { id: 'plan',    ico: '\uD83D\uDCC8', name: 'Plan del turno',   html: parts.plan },
+            { id: 'rate',    ico: '\u26A1',       name: 'JPH / UPH y metas', html: allConfigs.map(jphCard).join('') },
+            { id: 'turno',   ico: '\uD83D\uDD52', name: 'Turno y breaks',   html: parts.turno + parts.breaks },
+            { id: 'refresh', ico: '\uD83D\uDD04', name: 'Refresh y sem\u00E1foro', html: parts.refresh }
+        ];
+
+        let html = '<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 18px 10px;">' +
+                     '<div style="display:flex;align-items:center;gap:10px;"><span style="width:32px;height:32px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:16px;background:linear-gradient(135deg,#0a84ff,#5e5ce6);box-shadow:0 4px 14px rgba(10,132,255,0.35);">\u2699\uFE0F</span>' +
+                     '<div><div style="font-weight:700;font-size:16px;letter-spacing:-0.2px;">Configuraci\u00F3n</div><div style="color:#8e8e93;font-size:10.5px;">OB FCLM Report \u00B7 v' + SCRIPT_VERSION + '</div></div></div>' +
+                     '<span id="fclm-settings-close" title="Cerrar" style="cursor:pointer;width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,0.08);font-size:13px;color:#aeaeb2;transition:background .15s ease,color .15s ease;">\u2715</span></div>';
+        html += '<div id="obcfg-tabs" style="display:flex;gap:6px;padding:0 18px 10px;border-bottom:1px solid rgba(255,255,255,0.08);flex-wrap:wrap;">';
+        tabs.forEach((t, i) => {
+            html += '<button type="button" class="obcfg-tab" data-tab="' + t.id + '" style="display:inline-flex;align-items:center;gap:7px;padding:7px 16px;border:1px solid ' + (i === 0 ? '#0a84ff' : 'rgba(255,255,255,0.10)') + ';border-radius:980px;background:' + (i === 0 ? '#0a84ff' : 'rgba(255,255,255,0.06)') + ';color:' + (i === 0 ? '#fff' : '#f5f5f7') + ';font-size:12px;font-weight:600;font-family:inherit;cursor:pointer;transition:background .15s ease,color .15s ease;"><span>' + t.ico + '</span>' + t.name + '</button>';
         });
-
-        html += ptSettingsHTML();
-        html += '<div style="display:flex;gap:8px;margin-top:14px;"><button id="fclm-settings-save" style="flex:1;padding:8px;background:#0a84ff;border:none;border-radius:980px;color:#fff;font-weight:600;font-size:12px;cursor:pointer;transition:background .15s ease;">Guardar</button><button id="fclm-settings-reset" style="padding:8px 16px;background:rgba(255,255,255,0.08);border:none;border-radius:980px;color:#ff9f0a;font-weight:600;font-size:12px;cursor:pointer;">Resetear</button><button id="fclm-settings-cancel" style="flex:1;padding:8px;background:rgba(255,255,255,0.08);border:none;border-radius:980px;color:#aeaeb2;font-weight:600;font-size:12px;cursor:pointer;">Cancelar</button></div>';
+        html += '</div>';
+        html += '<div style="flex:1;overflow:auto;padding:14px 18px;">';
+        tabs.forEach((t, i) => {
+            html += '<div class="obcfg-pane" data-pane="' + t.id + '" style="display:' + (i === 0 ? 'grid' : 'none') + ';grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;align-items:start;">' + t.html + '</div>';
+        });
+        html += '</div>';
+        html += '<div style="display:flex;gap:8px;padding:12px 18px;border-top:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.02);"><button id="fclm-settings-save" style="flex:2;padding:9px;background:#0a84ff;border:none;border-radius:980px;color:#fff;font-weight:600;font-size:12.5px;cursor:pointer;transition:background .15s ease;">Guardar</button><button id="fclm-settings-reset" style="padding:9px 18px;background:rgba(255,255,255,0.08);border:none;border-radius:980px;color:#ff9f0a;font-weight:600;font-size:12.5px;cursor:pointer;">Resetear</button><button id="fclm-settings-cancel" style="flex:1;padding:9px;background:rgba(255,255,255,0.08);border:none;border-radius:980px;color:#aeaeb2;font-weight:600;font-size:12.5px;cursor:pointer;">Cancelar</button></div>';
 
         modal.innerHTML = html;
         overlay.appendChild(modal);
         document.body.appendChild(overlay);
+
+        // Pestañas
+        overlay.querySelectorAll('.obcfg-tab').forEach(tb => {
+            tb.addEventListener('mouseenter', () => { if (tb.dataset.on !== '1') { tb.style.background = 'rgba(10,132,255,0.35)'; } });
+            tb.addEventListener('mouseleave', () => { if (tb.dataset.on !== '1') { tb.style.background = 'rgba(255,255,255,0.06)'; } });
+            tb.addEventListener('click', () => {
+                overlay.querySelectorAll('.obcfg-tab').forEach(o => {
+                    const on = o === tb; o.dataset.on = on ? '1' : '0';
+                    o.style.background = on ? '#0a84ff' : 'rgba(255,255,255,0.06)';
+                    o.style.borderColor = on ? '#0a84ff' : 'rgba(255,255,255,0.10)';
+                    o.style.color = on ? '#fff' : '#f5f5f7';
+                });
+                overlay.querySelectorAll('.obcfg-pane').forEach(pn => { pn.style.display = pn.dataset.pane === tb.dataset.tab ? 'grid' : 'none'; });
+            });
+        });
+        overlay.querySelector('.obcfg-tab').dataset.on = '1';
 
         // Mode toggles
         ptBindSettings(overlay);
