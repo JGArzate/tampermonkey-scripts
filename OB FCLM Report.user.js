@@ -2,8 +2,8 @@
 // ==UserScript==
 // @name         OB FCLM Report
 // @namespace    http://tampermonkey.net/
-// @version      4.5
-// @description  v4.5: Copiar OB Stages como texto plano ordenado (una línea por destino, sin bloque de código)
+// @version      4.6
+// @description  v4.6: Productividad (Outbound DA y Throughput) de TLC1 y QYY7 con la misma regla: rate 3ª, plan 4ª y Δ horas 6ª columna
 // @author       Jorge Gomez (Jrgmz)
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=QYY7*
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=TLC1*
@@ -19,7 +19,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '4.5';
+    const SCRIPT_VERSION = '4.6';
 
     const CURRENT_WH = new URLSearchParams(window.location.search).get('warehouseId') || '';
 
@@ -94,10 +94,6 @@
         jphConfig: {
             'Transfer Out Pick - Total': { processId: '01003065', defaultPlan: 60, key: 'fclm_jph_qyy7_to_pick' },
             'TO Palletize': { processId: '01785143645486', defaultPlan: 60, key: 'fclm_jph_qyy7_transfer_out' }
-        },
-        rcSummaryTargets: {
-            'DA': { key: 'fclm_target_qyy7_da', defaultPlan: 141, label: 'Outbound (DA)' },
-            'THROUGHPUT': { key: 'fclm_target_qyy7_throughput', defaultPlan: 131, label: 'Throughput' }
         },
         deltaHrsMap: { 'DA': 'DA Bldg to Bldg Transfer TOTAL' },
         processLinks: {
@@ -246,11 +242,11 @@
         return null;
     }
 
-    // Fila del RC Summary de QYY7: [..., Unit, Vol, 0, 0, Horas, Rate, Rate]  (no trae plan ni %)
-    // El rate se toma como el último número NO CERO de la fila; las horas, el número anterior a ese rate.
-    function extractRCSummaryRow(cells, processName, targetPlan) {
+    // Fila del RC Summary (DA / THROUGHPUT), misma regla para TLC1 y QYY7.
+    // Columnas numéricas tras la unidad (EACH):  1ª = volumen · 2ª = horas trabajadas · 3ª = RATE actual · 4ª = PLAN · 5ª = horas al plan · 6ª = ΔHRS
+    function extractRCSummaryRow(cells, processName) {
         const ct = cells.map(c => (c.textContent || '').trim());
-        let unitIdx = ct.findIndex(t => ['EACH','Case','Pallet','Package'].includes(t));
+        const unitIdx = ct.findIndex(t => ['EACH','Case','Pallet','Package'].includes(t));
         const nums = [];
         ct.forEach((t, i) => {
             if (unitIdx >= 0 && i <= unitIdx) return;
@@ -258,27 +254,14 @@
             if (t.includes('%') || ['---','-',''].includes(t)) return;
             const n = parseFloat(t.replace(/,/g, '')); if (!isNaN(n)) nums.push(n);
         });
-        if (nums.length < 3) { console.warn('[OB FCLM] RC Summary fila corta', processName, ct); return null; }
+        if (nums.length < 6) { console.warn('[OB FCLM] RC Summary: fila con menos de 6 columnas numericas', processName, ct); return null; }
         const volume = nums[0];
-        // último valor distinto de cero = rate; el valor anterior distinto de cero = horas
-        let ri = -1;
-        for (let i = nums.length - 1; i >= 1; i--) { if (nums[i] > 0) { ri = i; break; } }
-        if (ri < 0) { console.warn('[OB FCLM] RC Summary sin rate', processName, ct); return null; }
-        const actualRate = nums[ri];
-        let hours = null;
-        for (let i = ri - 1; i >= 1; i--) { if (nums[i] > 0 && Math.abs(nums[i] - actualRate) > 1e-9) { hours = nums[i]; break; } }
-        const planRate = (targetPlan && targetPlan > 0) ? targetPlan : null;
-        const percentToPlan = planRate ? (actualRate / planRate) * 100 : null;
-        const deltaToPlanHrs = (planRate && hours != null) ? (volume / planRate) - hours : null;
-        console.log('[OB FCLM] RC Summary', processName, { volume, hours, actualRate, planRate, percentToPlan, deltaToPlanHrs, celdas: ct });
-        return { name: processName, volume, actualRate, planRate, percentToPlan, deltaToPlanHrs, hours };
-    }
-
-    function getRCTarget(config, procName) {
-        const t = config.rcSummaryTargets && config.rcSummaryTargets[procName]; if (!t) return null;
-        const saved = localStorage.getItem(t.key);
-        const v = saved != null ? parseFloat(saved) : t.defaultPlan;
-        return isNaN(v) ? null : v;
+        const actualRate = nums[2];            // 3ª numérica
+        const planRate = nums[3];              // 4ª numérica
+        const deltaToPlanHrs = nums[5];        // 6ª numérica
+        const percentToPlan = planRate > 0 ? (actualRate / planRate) * 100 : null;
+        console.log('[OB FCLM] RC Summary', processName, { volume, actualRate, planRate, deltaToPlanHrs, percentToPlan });
+        return { name: processName, volume, actualRate, planRate, percentToPlan, deltaToPlanHrs };
     }
 
     function extractMetricsFromDocument(doc, config) {
@@ -303,11 +286,11 @@
                 if(inRC&&cs&&parseInt(cs)>2){if(t.match(/^FC\s*Summary\s*$/i)||t.match(/^Outbound\s*$/i)||t.match(/^ICQA\s*$/i)||t.match(/^Other\s*$/i))inRC=false;}
             }
             // En QYY7 las filas DA / THROUGHPUT se buscan en toda la página (no solo dentro del bloque RC Summary)
-            if((inRC||config.rcSummaryTargets)&&cells.length>3){
+            if(inRC&&cells.length>3){
                 const ca=Array.from(cells), ct2=ca.map(c=>(c.textContent||'').trim());
                 config.productivity.processes.forEach(proc=>{
-                    if(ct2.some(t=>t.toLowerCase()===proc.name.toLowerCase())&&(!config.rcSummaryTargets||ct2.some(t=>['EACH','Case','Pallet','Package'].includes(t)))){
-                        const d=(config.rcSummaryTargets?extractRCSummaryRow(ca,proc.name,getRCTarget(config,proc.name)):null)||extractRowData(ca,proc.name);
+                    if(ct2.some(t=>t.toLowerCase()===proc.name.toLowerCase())){
+                        const d=extractRCSummaryRow(ca,proc.name)||extractRowData(ca,proc.name);
                         if(d){const key='RC_'+proc.name; if(!prod.find(m=>m.key===key)){d.key=key;d.displayName=proc.displayName;prod.push(d);}}
                     }
                 });
@@ -926,7 +909,7 @@
             prodRow.style.cssText = 'display:flex;gap:6px;flex:1;';
             wc.productivity.processes.forEach(proc => {
                 const m = pm.find(x => x.key === 'RC_' + proc.name);
-                let dHrs = (m && m.deltaToPlanHrs != null && wc.rcSummaryTargets) ? m.deltaToPlanHrs : null;
+                let dHrs = (m && m.deltaToPlanHrs != null) ? m.deltaToPlanHrs : null;
                 if (dHrs == null && wc.deltaHrsMap && wc.deltaHrsMap[proc.name]) {
                     const srcProc = mm.find(x => x.name === wc.deltaHrsMap[proc.name]);
                     if (srcProc) dHrs = srcProc.deltaToPlanHrs;
@@ -2283,10 +2266,6 @@
             { wh: 'QYY7', ico: '\u26A1', title: 'JPH \u00B7 QYY7', items: [
                 { label: 'Transfer Out Pick', key: 'fclm_jph_qyy7_to_pick', defaultVal: 60, type: 'single' },
                 { label: 'Transfer Out (TO Palletize)', key: 'fclm_jph_qyy7_transfer_out', defaultVal: 60, type: 'single' }
-            ]},
-            { wh: 'QYY7', ico: '\uD83C\uDFAF', title: 'Objetivo de rate \u00B7 Productividad QYY7', items: [
-                { label: 'Outbound (DA) \u2013 rate objetivo', key: 'fclm_target_qyy7_da', defaultVal: 141, type: 'single' },
-                { label: 'Throughput \u2013 rate objetivo', key: 'fclm_target_qyy7_throughput', defaultVal: 131, type: 'single' }
             ]}
         ];
 
@@ -2408,7 +2387,7 @@
         // Reset
         overlay.querySelector('#fclm-settings-reset').addEventListener('click', () => {
             if (confirm('\u00BFResetear todos los planes a valores autom\u00E1ticos?')) {
-                ['fclm_jph_tlc1_rc_sort','fclm_jph_tlc1_transfer_out','fclm_jph_tlc1_to_rwc','fclm_jph_qyy7_to_pick','fclm_jph_qyy7_transfer_out','fclm_target_qyy7_da','fclm_target_qyy7_throughput'].forEach(k => localStorage.removeItem(k));
+                ['fclm_jph_tlc1_rc_sort','fclm_jph_tlc1_transfer_out','fclm_jph_tlc1_to_rwc','fclm_jph_qyy7_to_pick','fclm_jph_qyy7_transfer_out'].forEach(k => localStorage.removeItem(k));
                 overlay.remove();
                 initBanner(true);
             }
