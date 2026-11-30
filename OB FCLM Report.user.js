@@ -2,14 +2,15 @@
 // ==UserScript==
 // @name         OB FCLM Report
 // @namespace    http://tampermonkey.net/
-// @version      3.9
-// @description  v3.9: Se quita Detalle RC Sort, Δ de Avance al Plan en verde/rojo con fondo y nueva sección AVERY (Dashboard y Routing) en QYY7
+// @version      4.2
+// @description  v4.2: Botón OB Stages (token por fetch, sin búsqueda), verificación de carga de ambos nodos con reintentos, refresh manual y auto-refresh a 10 min
 // @author       Jorge Gomez (Jrgmz)
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=QYY7*
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=TLC1*
 // @grant        GM_xmlhttpRequest
 // @connect      raw.githubusercontent.com
 // @connect      github.com
+// @connect      trans-logistics.amazon.com
 // @run-at       document-idle
 // @updateURL    https://raw.githubusercontent.com/JGArzate/tampermonkey-scripts/main/OB%20FCLM%20Report.user.js
 // @downloadURL  https://raw.githubusercontent.com/JGArzate/tampermonkey-scripts/main/OB%20FCLM%20Report.user.js
@@ -18,7 +19,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '3.9';
+    const SCRIPT_VERSION = '4.2';
 
     const CURRENT_WH = new URLSearchParams(window.location.search).get('warehouseId') || '';
 
@@ -118,7 +119,8 @@
             'Transfer Out Pick - Total': [
                 { name: '\uD83D\uDCCA Rodeo', url: 'https://rodeo-iad.amazon.com/QYY7/ExSD?yAxis=PROCESS_PATH&zAxis=WORK_POOL&shipmentTypes=TRANSSHIPMENTS&exSDRange.quickRange=ALL&exSDRange.dailyStart=00%3A00&exSDRange.dailyEnd=00%3A00&giftOption=ALL&fulfillmentServiceClass=ALL&fracs=ALL&isEulerExSDMiss=ALL&isEulerPromiseMiss=ALL&isEulerUpgraded=ALL&isReactiveTransfer=ALL&_workPool=on&workPool=ReadyToPick&workPool=ReadyToPickHardCapped&workPool=ReadyToPickUnconstrained&workPool=PickingNotYetPicked&workPool=PickingNotYetPickedPrioritized&workPool=PickingNotYetPickedNotPrioritized&workPool=PickingNotYetPickedHardCapped&workPool=CrossdockNotYetPicked&_workPool=on&workPool=PickingPicked&workPool=PickingPickedInProgress&workPool=PickingPickedInTransit&workPool=PickingPickedRouting&workPool=PickingPickedAtDestination&workPool=Inducted&workPool=RebinBuffered&workPool=Sorted&workPool=GiftWrap&workPool=Packing&workPool=Scanned&workPool=ProblemSolving&workPool=ProcessPartial&workPool=SoftwareException&workPool=Crossdock&workPool=PreSort&workPool=TransshipSorted&workPool=Palletized&_workPool=on&workPool=ManifestPending&workPool=ManifestPendingVerification&workPool=Manifested&workPool=Loaded&workPool=TransshipManifested&_workPool=on&processPath=&minPickPriority=MIN_PRIORITY&shipMethod=&shipOption=&sortCode=&fnSku=' },
                 { name: '\uD83D\uDC64 Elegir Pickers', url: 'https://eligibility.us-east-1-prod.picking.aft.amazon.dev/QYY7/picker-eligibilities' },
-                { name: '\uD83C\uDFAF Pick Console', url: 'https://picking-console.na.picking.aft.a2z.com/fc/QYY7/pick-workforce' }
+                { name: '\uD83C\uDFAF Pick Console', url: 'https://picking-console.na.picking.aft.a2z.com/fc/QYY7/pick-workforce' },
+                { name: '\uD83D\uDCE6 Consolidation', url: 'https://consolidation-portal-iad.iad.proxy.amazon.com/#/QYY7/consolidationRequest' }
             ]
         },
         externalFetch: [
@@ -136,6 +138,7 @@
         const style = document.createElement('style');
         style.id = 'fclm-hover-styles';
         style.textContent = `
+            @keyframes obSpin{to{transform:rotate(360deg)}}
             #fclm-banner, #fclm-banner * { box-sizing:border-box; -webkit-font-smoothing:antialiased; }
             .fclm-card { transition: transform .18s ease, background .18s ease; position:relative; z-index:1; }
             .fclm-card:hover { transform: translateY(-1px); background: rgba(255,255,255,0.09) !important; z-index:10; }
@@ -410,36 +413,70 @@
 
     }
 
+    // ---- Verificación de carga: ambos nodos + Function Rollups. Reintenta lo que falle y reporta el resultado ----
+    let lastLoadReport = { ok: true, faltan: [], hora: '' };
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    async function withRetry(fn, valido, intentos) {
+        let r = null;
+        for (let i = 0; i < intentos; i++) {
+            try { r = await fn(); } catch (e) { r = null; }
+            if (valido(r)) return r;
+            if (i < intentos - 1) await sleep(1200 * (i + 1));
+        }
+        return r;
+    }
+    const metricasValidas = m => !!m && Array.isArray(m.main) && m.main.length > 0;
+
     async function loadAllMetrics(){
         const localCfg=CURRENT_WH==='QYY7'?QYY7_CONFIG:TLC1_CONFIG;
         const remoteCfg=CURRENT_WH==='QYY7'?TLC1_CONFIG:QYY7_CONFIG;
         const remoteWH=CURRENT_WH==='QYY7'?'TLC1':'QYY7';
-        metricsStore[CURRENT_WH]=extractMetricsFromDocument(document,localCfg);
-        const promises=[], extVals={};
-        promises.push(fetchRemotePPR(remoteWH,remoteCfg).then(m=>{metricsStore[remoteWH]=m;}));
+        const faltan = [];
 
+        // Nodo en pantalla (se lee de la propia página)
+        const local = extractMetricsFromDocument(document,localCfg);
+        if (metricasValidas(local)) metricsStore[CURRENT_WH] = local; else faltan.push(CURRENT_WH + ' (pantalla)');
+
+        const extVals={};
+        const tareas=[];
+
+        // Nodo remoto: hasta 3 intentos
+        tareas.push(withRetry(() => fetchRemotePPR(remoteWH,remoteCfg), metricasValidas, 3).then(m=>{
+            if (metricasValidas(m)) metricsStore[remoteWH]=m; else faltan.push(remoteWH + ' (nodo remoto)');
+        }));
+
+        // Function Rollups (densidades, JPH, etc.): hasta 3 intentos cada uno
         const allExternalFetches = [...TLC1_CONFIG.externalFetch, ...QYY7_CONFIG.externalFetch];
         for(let c of allExternalFetches){
             const wh = c.warehouseId;
-            promises.push(fetchValueFromFunctionRollup(c.processId, wh, c.valueIndex).then(v=>{
+            tareas.push(withRetry(() => fetchValueFromFunctionRollup(c.processId, wh, c.valueIndex), v => v !== null && v !== undefined, 3).then(v=>{
                 extVals[wh + '_' + c.targetProcess] = v;
+                if (v === null || v === undefined) faltan.push(wh + ' ' + c.targetProcess + ' (densidad)');
             }));
         }
-
-        // Fetch JPH for configured processes
         const allJphConfigs = [
             ...(TLC1_CONFIG.jphConfig ? Object.entries(TLC1_CONFIG.jphConfig).map(([k,v])=>({...v, name:k, wh:'TLC1'})) : []),
             ...(QYY7_CONFIG.jphConfig ? Object.entries(QYY7_CONFIG.jphConfig).map(([k,v])=>({...v, name:k, wh:'QYY7'})) : [])
         ];
         for(let j of allJphConfigs){
-            promises.push(fetchValueFromFunctionRollup(j.processId, j.wh, j.fetchType || 'jph').then(v=>{
+            tareas.push(withRetry(() => fetchValueFromFunctionRollup(j.processId, j.wh, j.fetchType || 'jph'), v => v !== null && v !== undefined, 3).then(v=>{
                 extVals[j.wh + '_jph_' + j.name] = v;
+                if (v === null || v === undefined) faltan.push(j.wh + ' ' + j.name + ' (JPH/UPH)');
             }));
         }
 
-        await Promise.all(promises);
+        await Promise.all(tareas);
         applyExternalVols('QYY7', metricsStore.QYY7.main, extVals);
         applyExternalVols('TLC1', metricsStore.TLC1.main, extVals);
+
+        // Los dos nodos deben tener datos principales y de productividad
+        ['TLC1','QYY7'].forEach(n => {
+            if (!metricsStore[n].main.length && !faltan.some(f => f.indexOf(n) === 0)) faltan.push(n + ' (sin procesos)');
+            if (!metricsStore[n].productivity.length) faltan.push(n + ' (productividad)');
+        });
+        lastLoadReport = { ok: faltan.length === 0, faltan: faltan, hora: new Date().toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) };
+        console.log('[OB FCLM] Carga ' + (lastLoadReport.ok ? 'completa' : 'incompleta: ' + faltan.join(', ')));
+        return lastLoadReport;
     }
 
     function getStatus(pct,rate,plan){
@@ -820,8 +857,10 @@
                 ">Verificando…</span>
             </div>
             <div style="display:flex;align-items:center;gap:8px;">
+                <span id="fclm-load-chip" style="font-size:10px;font-weight:600;padding:2px 10px;border-radius:980px;background:rgba(255,255,255,0.08);color:#8e8e93;cursor:pointer;white-space:nowrap;transition:background .15s ease;user-select:none;">…</span>
                 <span id="fclm-ar-chip" style="font-size:10px;font-weight:600;padding:2px 10px;border-radius:980px;background:rgba(255,255,255,0.08);color:#8e8e93;cursor:pointer;white-space:nowrap;transition:background .15s ease;user-select:none;">\u21BB \u2026</span>
                 <span style="color:#8e8e93;font-size:10px;font-weight:500;">${dateStr} · ${timeStr}</span>
+                <div id="fclm-refresh-btn" title="Actualizar ahora" style="${iconBtn}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="display:block;"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></div>
                 <div id="fclm-settings-btn" title="Configuración de JPH/UPH" style="${iconBtn}">\u2699\uFE0F</div>
                 <div id="fclm-min-btn" title="Minimizar" style="${iconBtn}font-size:14px;font-weight:600;line-height:1;">\u2212</div>
             </div>
@@ -956,8 +995,6 @@
             }
         });
 
-        const footerRow = document.createElement('div');
-        footerRow.style.cssText = 'display:flex;justify-content:center;align-items:center;gap:6px;flex:1;flex-wrap:wrap;';
         const footerBtnStyle = 'background:rgba(255,255,255,0.07);border:none;color:#f5f5f7;border-radius:980px;padding:6px 14px;cursor:pointer;font-size:11px;font-weight:500;font-family:inherit;white-space:nowrap;';
         function addHover(b){ b.className='fclm-btn'; b.addEventListener('mouseenter',()=>{b.style.background='#0a84ff';b.style.color='#ffffff';}); b.addEventListener('mouseleave',()=>{b.style.background='rgba(255,255,255,0.07)';b.style.color='#f5f5f7';}); }
         function mkBtn(txt,action){
@@ -970,32 +1007,64 @@
             return b;
         }
 
-        footerRow.appendChild(mkBtn('\uD83D\uDC65 Asistencia AA','https://fclm-portal.amazon.com/reports/ppaAttendance?&warehouseId=TLC1'));
-        footerRow.appendChild(mkBtn('\uD83D\uDD52 Time Card','https://atoz.amazon.work/timecard/managerView/'));
-        footerRow.appendChild(mkBtn('\u23F1\uFE0F Tiempo Muerto','https://fclm-portal.amazon.com/reports/timeOnTask?&warehouseId=TLC1'));
-        footerRow.appendChild(mkBtn('\uD83D\uDCAC Engage','https://atoz.amazon.work/engage/conversation-hub?f=NrBEHkDkH0AUCUCiBZAkgZUaANAb1AG4CGANgK4CmoAXKAC4BOloAvgLptA'));
-        footerRow.appendChild(mkBtn('\uD83D\uDD27 Troubleshoot','https://trans-logistics.amazon.com/sortcenter/tantei?nodeId=TLC1'));
-        footerRow.appendChild(mkBtn('\uD83D\uDD00 Transfers','https://fclm-portal.amazon.com/laborTransfer/schedule?&warehouseId=TLC1'));
-        footerRow.appendChild(mkBtn('\uD83D\uDD0D FC Research','https://qi-fcresearch-na.corp.amazon.com/TLC1/results?s='));
-        footerRow.appendChild(mkBtn('\uD83D\uDCF1 Escanear','https://fcmenu-iad-regionalized.corp.amazon.com/TLC1/laborTrackingKiosk'));
-        footerRow.appendChild(mkBtn('\uD83E\uDDFE ASIN Profile','https://rno-tools.corp.amazon.com/kiosk/asin_profile/?fc=TLC1'));
+        // ----- Footer por secciones: Avance/Performance | Managers | Staffing | Herramientas | (derecha) TLC1 Flow -----
+        function mkSection(title, nodes) {
+            const box = document.createElement('div');
+            box.style.cssText = 'display:flex;flex-direction:column;gap:3px;align-items:center;padding:4px 10px 6px;border-radius:12px;background:rgba(255,255,255,0.035);border:1px solid rgba(255,255,255,0.06);';
+            const t = document.createElement('div');
+            t.style.cssText = 'color:#8e8e93;font-size:9px;font-weight:700;letter-spacing:1.1px;text-transform:uppercase;';
+            t.textContent = title;
+            const row = document.createElement('div');
+            row.style.cssText = 'display:flex;gap:5px;align-items:center;flex-wrap:wrap;justify-content:center;';
+            nodes.forEach(n => row.appendChild(n));
+            box.appendChild(t); box.appendChild(row);
+            return box;
+        }
 
-
-        // Botones Avance al Plan / Performance (integrados)
         const footerWrap = document.createElement('div');
-        footerWrap.style.cssText = 'display:flex;justify-content:center;align-items:center;gap:8px;padding-top:2px;width:100%;';
-        footerWrap.appendChild(ptButton('avance', '\uD83D\uDCC8', 'Avance al Plan'));
-        footerWrap.appendChild(ptButton('perf', '\u26A1', 'Performance'));
-        footerWrap.appendChild(footerRow);
+        footerWrap.style.cssText = 'display:flex;justify-content:flex-start;align-items:stretch;gap:8px;padding-top:2px;width:100%;flex-wrap:wrap;';
 
-        // Botón grande TLC1 Flow (esquina inferior derecha del footer)
+        // 1) Avance al Plan / Performance
+        footerWrap.appendChild(mkSection('Seguimiento', [ptButton('avance', '\uD83D\uDCC8', 'Avance al Plan'), ptButton('perf', '\u26A1', 'Performance')]));
+        // 2) Managers
+        footerWrap.appendChild(mkSection('Managers', [
+            mkBtn('\uD83D\uDD52 Time Card','https://atoz.amazon.work/timecard/managerView/'),
+            mkBtn('\uD83D\uDCAC Engage','https://atoz.amazon.work/engage/conversation-hub?f=NrBEHkDkH0AUCUCiBZAkgZUaANAb1AG4CGANgK4CmoAXKAC4BOloAvgLptA'),
+            mkBtn('\uD83D\uDC65 Asistencia AA','https://fclm-portal.amazon.com/reports/ppaAttendance?&warehouseId=TLC1')
+        ]));
+        // 3) Staffing
+        footerWrap.appendChild(mkSection('Staffing', [
+            mkBtn('\u23F1\uFE0F Tiempo Muerto','https://fclm-portal.amazon.com/reports/timeOnTask?&warehouseId=TLC1'),
+            mkBtn('\uD83D\uDCF1 Escanear','https://fcmenu-iad-regionalized.corp.amazon.com/TLC1/laborTrackingKiosk'),
+            mkBtn('\uD83D\uDD00 Transfers','https://fclm-portal.amazon.com/laborTransfer/schedule?&warehouseId=TLC1'),
+            mkBtn('\uD83E\uDDED ZoneRa','https://zone-ra.amazon.dev/roster/tlc1/ob/dock/')
+        ]));
+        // 4) Herramientas
+        footerWrap.appendChild(mkSection('Herramientas', [
+            mkBtn('\uD83D\uDD27 Troubleshoot','https://trans-logistics.amazon.com/sortcenter/tantei?nodeId=TLC1'),
+            mkBtn('\uD83D\uDD0D FC Research','https://qi-fcresearch-na.corp.amazon.com/TLC1/results?s='),
+            mkBtn('\uD83E\uDDFE ASIN Profile','https://rno-tools.corp.amazon.com/kiosk/asin_profile/?fc=TLC1'),
+            mkBtn('\uD83D\uDDA8\uFE0F Impresi\u00F3n STKS','https://stem-na.corp.amazon.com/node/TLC1/equipment')
+        ]));
+
+        // Botón grande TLC1 Flow (siempre hasta la derecha)
         const flowBtn = document.createElement('button');
         flowBtn.id = 'fclm-flow-btn';
         flowBtn.innerHTML = '<span style="display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:7px;background:rgba(255,255,255,0.14);font-size:13px;">\uD83D\uDD04</span><span>TLC1 Flow</span>';
-        flowBtn.style.cssText = 'display:inline-flex;align-items:center;gap:8px;margin-left:auto;flex-shrink:0;background:rgba(255,255,255,0.07);border:1px solid rgba(10,132,255,0.55);color:#f5f5f7;border-radius:980px;padding:8px 20px 8px 8px;cursor:pointer;font-size:13px;font-weight:700;font-family:inherit;white-space:nowrap;transition:background .18s ease,color .18s ease,transform .18s ease,box-shadow .18s ease;';
+        flowBtn.style.cssText = 'display:inline-flex;align-items:center;align-self:center;gap:8px;margin-left:auto;flex-shrink:0;background:rgba(255,255,255,0.07);border:1px solid rgba(10,132,255,0.55);color:#f5f5f7;border-radius:980px;padding:8px 20px 8px 8px;cursor:pointer;font-size:13px;font-weight:700;font-family:inherit;white-space:nowrap;transition:background .18s ease,color .18s ease,transform .18s ease,box-shadow .18s ease;';
         flowBtn.addEventListener('mouseenter', () => { flowBtn.style.background = '#0a84ff'; flowBtn.style.color = '#ffffff'; flowBtn.style.transform = 'translateY(-1px)'; flowBtn.style.boxShadow = '0 8px 20px rgba(10,132,255,0.40)'; });
         flowBtn.addEventListener('mouseleave', () => { flowBtn.style.background = 'rgba(255,255,255,0.07)'; flowBtn.style.color = '#f5f5f7'; flowBtn.style.transform = 'none'; flowBtn.style.boxShadow = 'none'; });
         flowBtn.addEventListener('click', () => { window.open('https://tlc1-flow.beta.harmony.a2z.com/?sitio=TLC1', '_blank'); });
+        // Botón OB Stages (a un lado de TLC1 Flow)
+        const stgBtn = document.createElement('button');
+        stgBtn.id = 'obstg-btn';
+        stgBtn.innerHTML = '<span style="display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:7px;background:rgba(255,255,255,0.14);font-size:13px;">\u2708\uFE0F</span><span>OB Stages</span>';
+        stgBtn.style.cssText = 'display:inline-flex;align-items:center;align-self:center;gap:8px;margin-left:auto;flex-shrink:0;background:rgba(255,255,255,0.07);border:1px solid rgba(255,159,10,0.6);color:#f5f5f7;border-radius:980px;padding:8px 20px 8px 8px;cursor:pointer;font-size:13px;font-weight:700;font-family:inherit;white-space:nowrap;transition:background .18s ease,color .18s ease,transform .18s ease,box-shadow .18s ease;';
+        stgBtn.addEventListener('mouseenter', () => { stgBtn.style.background = '#ff9f0a'; stgBtn.style.color = '#000'; stgBtn.style.transform = 'translateY(-1px)'; stgBtn.style.boxShadow = '0 8px 20px rgba(255,159,10,0.40)'; });
+        stgBtn.addEventListener('mouseleave', () => { stgBtn.style.transform = 'none'; stgBtn.style.boxShadow = 'none'; stgBtn.style.color = '#f5f5f7'; stgSyncBtn(); if (!stgIsOpen()) stgBtn.style.background = 'rgba(255,255,255,0.07)'; });
+        stgBtn.addEventListener('click', stgToggle);
+        footerWrap.appendChild(stgBtn);
+        flowBtn.style.marginLeft = '0';
         footerWrap.appendChild(flowBtn);
 
         contentWrap.appendChild(footerWrap);
@@ -1032,6 +1101,14 @@
         document.body.style.paddingTop = (banner.offsetHeight + 4) + 'px';
 
 
+        const rfBtn = document.getElementById('fclm-refresh-btn');
+        if (rfBtn) {
+            rfBtn.addEventListener('mouseenter', () => { rfBtn.style.background = '#0a84ff'; });
+            rfBtn.addEventListener('mouseleave', () => { rfBtn.style.background = 'rgba(255,255,255,0.08)'; });
+            rfBtn.addEventListener('click', manualRefresh);
+        }
+        const ldChip = document.getElementById('fclm-load-chip');
+        if (ldChip) { ldChip.addEventListener('click', manualRefresh); showLoadStatus(lastLoadReport); }
         const arChip = document.getElementById('fclm-ar-chip');
         if (arChip) {
             arChip.addEventListener('mouseenter', () => { arChip.style.background = 'rgba(10,132,255,0.35)'; });
@@ -1054,15 +1131,17 @@
     }
     // ============= AUTO-REFRESH GLOBAL (banner + panel) =============
     const AR_KEY = 'obfclm_autorefresh';           // { on: true|false, minutes: n }
-    const AR_DEFAULT = { on: true, minutes: 5 };
+    const AR_DEFAULT = { on: true, minutes: 10 };
     function arLoad() {
         try {
             const v = JSON.parse(localStorage.getItem(AR_KEY) || 'null');
+            // Migración: el default anterior era 5 min; si quedó guardado sin que el usuario lo eligiera, pasa a 10
+            if (v && v.minutes === 5 && !v.custom) { v.minutes = AR_DEFAULT.minutes; try { localStorage.setItem(AR_KEY, JSON.stringify(v)); } catch (e2) {} }
             const m = v && Number(v.minutes);
             return { on: v ? v.on !== false : AR_DEFAULT.on, minutes: (m >= 1 && m <= 240) ? Math.round(m) : AR_DEFAULT.minutes };
         } catch (e) { return { on: AR_DEFAULT.on, minutes: AR_DEFAULT.minutes }; }
     }
-    function arSave(cfg) { try { localStorage.setItem(AR_KEY, JSON.stringify({ on: !!cfg.on, minutes: cfg.minutes })); } catch (e) {} }
+    function arSave(cfg) { try { localStorage.setItem(AR_KEY, JSON.stringify({ on: !!cfg.on, minutes: cfg.minutes, custom: true })); } catch (e) {} }
     let arTimer = null, arNext = 0, arTick = null;
     function arFmt(sec) { const m = Math.floor(sec / 60), s2 = sec % 60; return m + ':' + String(s2).padStart(2, '0'); }
     function arUpdateLabel() {
@@ -1090,15 +1169,42 @@
     }
     function arToggle() { const c = arLoad(); c.on = !c.on; arSave(c); arStart(); }
 
-    let _bannerBusy=false, _lastDataSig='';
+    let _bannerBusy=false, _lastDataSig='', _manualRun=false;
     function initBanner(force){
-        if(_bannerBusy)return;
+        if(_bannerBusy)return Promise.resolve();
         _bannerBusy=true;
-        loadAllMetrics().then(()=>{
-            const sig=JSON.stringify(metricsStore)+'|'+isMinimized;
+        setRefreshSpin(true);
+        return (async function(){
+            let rep = await loadAllMetrics();
+            // Si algo no cargó, un segundo intento completo tras una pausa breve
+            if(!rep.ok){ await sleep(2500); rep = await loadAllMetrics(); }
+            const sig=JSON.stringify(metricsStore)+'|'+isMinimized+'|'+(rep.ok?'ok':'inc');
             const existe=document.getElementById('fclm-banner')||document.getElementById('fclm-pill');
             if(force===true||!existe||sig!==_lastDataSig){ _lastDataSig=sig; createBanner(); }
-        }).finally(()=>{ _bannerBusy=false; });
+            showLoadStatus(rep);
+            return rep;
+        })().catch(function(e){ console.warn('[OB FCLM] initBanner:', e); }).finally(function(){ _bannerBusy=false; setRefreshSpin(false); });
+    }
+
+    // ---- Indicador de estado de la carga (en la barra de título) + botón de refresh manual ----
+    function setRefreshSpin(on){
+        const b=document.getElementById('fclm-refresh-btn'); if(!b)return;
+        b.dataset.busy=on?'1':'0';
+        b.style.opacity=on?'0.55':'1';
+        b.style.pointerEvents=on?'none':'auto';
+        const ic=b.querySelector('svg'); if(ic) ic.style.animation=on?'obSpin .8s linear infinite':'none';
+    }
+    function showLoadStatus(rep){
+        const c=document.getElementById('fclm-load-chip'); if(!c||!rep)return;
+        if(rep.ok){ c.textContent='\u2713 Datos completos'; c.style.color='#30d158'; c.style.background='rgba(48,209,88,0.12)'; c.title='TLC1 y QYY7 cargaron completos \u00B7 '+rep.hora; }
+        else { c.textContent='\u26A0 Faltan '+rep.faltan.length+' dato'+(rep.faltan.length===1?'':'s'); c.style.color='#ff9f0a'; c.style.background='rgba(255,159,10,0.14)'; c.title='No cargaron: '+rep.faltan.join(', ')+'\nClic para reintentar'; }
+    }
+    function manualRefresh(){
+        if(_bannerBusy)return;
+        initBanner(true);
+        if (typeof ptView !== 'undefined' && ptView && !ptEditing) ptRefresh();
+        if (typeof stgIsOpen === 'function' && stgIsOpen()) stgRefresh();
+        arStart();   // reinicia la cuenta regresiva del auto-refresh
     }
 
     function waitForData(){
@@ -1455,6 +1561,26 @@
             '.obpt-bar{height:3px;border-radius:3px;background:rgba(255,255,255,0.07);margin:4px auto 0;width:58px;overflow:hidden;}' +
             '.obpt-bar b{display:block;height:100%;border-radius:3px;transition:width .5s ease;}' +
             '.obpt-fg{background:#30d158;} .obpt-fy{background:#ff9f0a;} .obpt-fr{background:#ff453a;} .obpt-fn{background:#636366;}' +
+            '.obcfg-card{background:rgba(255,255,255,0.045);border:1px solid rgba(255,255,255,0.08);border-radius:14px;padding:10px 12px;display:flex;flex-direction:column;gap:2px;min-width:0;}' +
+            '.obcfg-ct{display:flex;align-items:center;gap:8px;font-size:11px;font-weight:800;letter-spacing:1px;text-transform:uppercase;color:#f5f5f7;padding-bottom:7px;margin-bottom:3px;border-bottom:2px solid var(--cc);}' +
+            '.obcfg-ci{width:22px;height:22px;border-radius:7px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;background:rgba(255,255,255,0.08);}' +
+            '.obcfg-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid rgba(255,255,255,0.05);}' +
+            '.obcfg-row:last-child{border-bottom:none;}' +
+            '.obcfg-lb{font-size:11px;font-weight:600;color:#f5f5f7;}' +
+            '.obcfg-un{color:#8e8e93;font-weight:500;font-size:10px;}' +
+            '.obcfg-flat{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px;}' +
+            '#obstg-panel table{width:100%;border-collapse:separate;border-spacing:0;font-size:12px;}' +
+            '#obstg-panel th{color:#8e8e93;font-weight:600;font-size:10px;text-align:center;padding:5px 6px;border-bottom:1px solid rgba(255,255,255,0.08);position:sticky;top:0;background:rgba(10,10,12,0.96);}' +
+            '#obstg-panel th:first-child,#obstg-panel td:first-child{text-align:left;}' +
+            '#obstg-panel td{color:#f5f5f7;text-align:center;padding:5px 6px;border-bottom:1px solid rgba(255,255,255,0.05);font-variant-numeric:tabular-nums;}' +
+            '#obstg-panel tbody tr{transition:background .15s ease;} #obstg-panel tbody tr:hover{background:rgba(255,255,255,0.05);}' +
+            '#obstg-panel a.obstg-n{display:inline-block;min-width:38px;padding:2px 8px;border-radius:980px;font-weight:700;text-decoration:none;}' +
+            '#obstg-panel a.obstg-n.on{background:rgba(10,132,255,0.18);color:#64b5ff;} #obstg-panel a.obstg-n.off{background:rgba(255,255,255,0.05);color:#636366;}' +
+            '#obstg-panel a.obstg-n:hover{background:#0a84ff;color:#fff;}' +
+            '#obstg-panel tr.obstg-total td{font-weight:800;border-top:2px solid rgba(255,255,255,0.18);border-bottom:none;color:#f5f5f7;}' +
+            '.obpt-dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:1px;}' +
+            '.obpt-dot.on{animation:obptPulse 1.8s ease-in-out infinite;}' +
+            '@keyframes obptPulse{0%{box-shadow:0 0 0 0 rgba(48,209,88,0.65);}70%{box-shadow:0 0 0 6px rgba(48,209,88,0);}100%{box-shadow:0 0 0 0 rgba(48,209,88,0);}}' +
             '.obpt-loading{color:#8e8e93;font-size:12px;text-align:center;padding:18px 0;}' +
             '.obpt-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:980px;background:rgba(255,255,255,0.06);color:#aeaeb2;font-size:10.5px;}' +
             '.obpt-shimmer{background:linear-gradient(90deg,rgba(255,255,255,0.04),rgba(255,255,255,0.10),rgba(255,255,255,0.04));background-size:200% 100%;animation:obptSh 1.2s ease-in-out infinite;border-radius:8px;height:14px;margin:6px 0;}' +
@@ -1688,6 +1814,15 @@
         }
     }
 
+    // Indicador pequeño: detección automática de turno activa (verde, parpadea suave) o inactiva (ámbar = turno manual)
+    function ptAutoChip() {
+        const manual = ptTurnoManual().activo;
+        const on = !manual;
+        const col = on ? '#30d158' : '#ff9f0a';
+        return '<span class="obpt-chip obpt-auto" title="' + (on ? 'La detecci\u00F3n autom\u00E1tica del turno est\u00E1 activa' : 'Turno manual: la detecci\u00F3n autom\u00E1tica est\u00E1 apagada (se cambia en \u270E)') + '" style="color:' + col + ';font-weight:600;border:1px solid ' + col + '55;">' +
+               '<i class="obpt-dot' + (on ? ' on' : '') + '" style="background:' + col + ';"></i>' + (on ? 'Turno auto: activo' : 'Turno auto: inactivo') + '</span>';
+    }
+
     async function ptRenderAvance(tk, tkReal) {
         const plan = ptCargarPlan();
         const datos = { TLC1: await ptDatosNodo('TLC1', tk), QYY7: await ptDatosNodo('QYY7', tk) };
@@ -1697,6 +1832,7 @@
                 '<span class="obpt-chip">\u23F3 Restante ' + ptHoras(rest) + '</span>' +
                 '<span class="obpt-chip"><span style="color:#30d158;">\u25CF</span> \u2265 ' + PT.semaforo.verde + '% <span style="color:#ff9f0a;margin-left:4px;">\u25CF</span> \u2265 ' + PT.semaforo.amarillo + '% <span style="color:#ff453a;margin-left:4px;">\u25CF</span> menor</span>' +
                 (brk ? '<span class="obpt-chip" style="color:#ff9f0a;">\u23F8 ' + brk.nombre + '</span>' : '') +
+                ptAutoChip() +
                 '</div><div class="obpt-grid">';
         let sinPlan = true;
         Object.keys(PT.nodos).forEach(function(nk) {
@@ -1763,46 +1899,210 @@
         return h;
     }
 
+
+    // ═══════════════════════════════════════════════════════════════
+    //  OB STAGES  (integrado desde "OB Stages Finder" + token CSRF de "OB Dock Loads")
+    //  El token se obtiene del HTML de tantei con un fetch normal: ya no hace falta abrir una búsqueda.
+    // ═══════════════════════════════════════════════════════════════
+    const STG_DESTS = ['BJX1','GDL1','HMO3','MEX2','MEX6','MID1','MTY1','MTY3','MEX3','TIJ1','VXK6','VXK7'];
+    const STG_DESTS_BY_NODE = {
+        TLC1: ['BJX1','GDL1','HMO3','MEX2','MEX6','MID1','MTY1','MTY3','MEX3','TIJ1'],
+        QYY7: ['BJX1','GDL1','HMO3','MEX2','MEX6','MID1','MTY1','MTY3','MEX3','TIJ1','VXK6','VXK7']
+    };
+    const STG_TANTEI = 'https://trans-logistics.amazon.com/sortcenter/tantei';
+    const STG_GRAPHQL = 'https://trans-logistics.amazon.com/sortcenter/tantei/graphql';
+    const STG_QUERY = 'query ($queryInput: [SearchTermInput!]!) { searchEntities(searchTerms: $queryInput) { searchTerm { nodeId searchId } summary { ... on ContainerSummary { containerLabel childrenCountDetails { childrenCount hasMoreChildren } } } } }';
+    const STG_KEY_POS = 'obstg_pos';
+    let stgToken = null, stgData = null, stgBusy = false, stgLastTime = '', stgError = '';
+
+    // GM_xmlhttpRequest evita CSP/CORS de FCLM; si no está disponible, fetch normal
+    function stgReq(opts) {
+        return new Promise(function(resolve, reject) {
+            if (typeof GM_xmlhttpRequest === 'function') {
+                GM_xmlhttpRequest({ method: opts.method || 'GET', url: opts.url, headers: opts.headers || {}, data: opts.body, timeout: 25000,
+                    anonymous: false,
+                    onload: function(r) { resolve({ status: r.status, text: r.responseText }); },
+                    onerror: function() { reject(new Error('Error de red')); }, ontimeout: function() { reject(new Error('Timeout')); } });
+            } else {
+                fetch(opts.url, { method: opts.method || 'GET', headers: opts.headers || {}, body: opts.body, credentials: 'include' })
+                    .then(function(r) { return r.text().then(function(t) { resolve({ status: r.status, text: t }); }); }, reject);
+            }
+        });
+    }
+    async function stgFetchToken() {
+        const r = await stgReq({ url: STG_TANTEI + '?nodeId=TLC1' });
+        const m = r.text.match(/name=['"]__token_['"]\s+value=['"]([^'"]+)['"]/) || r.text.match(/value=['"]([^'"]+)['"]\s+name=['"]__token_['"]/);
+        if (!m) throw new Error('No se pudo leer el token de tantei (\u00BFsesi\u00F3n vencida?)');
+        stgToken = m[1];
+        return stgToken;
+    }
+    async function stgQueryNode(node) {
+        const input = STG_DESTS_BY_NODE[node].map(function(d) { return { nodeId: node, searchId: 'STG-' + d, searchIdType: 'UNKNOWN' }; });
+        for (let intento = 0; intento < 2; intento++) {
+            if (!stgToken) await stgFetchToken();
+            const r = await stgReq({ method: 'POST', url: STG_GRAPHQL, headers: { 'Content-Type': 'application/json', 'anti-csrftoken-a2z': stgToken },
+                                     body: JSON.stringify({ query: STG_QUERY, variables: { queryInput: input } }) });
+            if (r.status === 403 || r.status === 401) { stgToken = null; continue; }      // token vencido: pedir otro y reintentar una vez
+            if (r.status < 200 || r.status >= 300) throw new Error('HTTP ' + r.status + ' en ' + node);
+            const j = JSON.parse(r.text), out = {};
+            if (!j.data || !j.data.searchEntities) throw new Error('Respuesta vac\u00EDa de ' + node);
+            j.data.searchEntities.forEach(function(e) {
+                if (e.searchTerm && e.summary && e.summary.childrenCountDetails) out[e.searchTerm.searchId.replace('STG-', '')] = e.summary.childrenCountDetails.childrenCount || 0;
+            });
+            return out;
+        }
+        throw new Error('Token rechazado en ' + node);
+    }
+    async function stgRefresh() {
+        if (stgBusy) return;
+        stgBusy = true; stgError = '';
+        stgRender();
+        try {
+            const res = {};
+            STG_DESTS.forEach(function(d) { res[d] = { TLC1: null, QYY7: null }; });
+            const parts = await Promise.all(['TLC1', 'QYY7'].map(function(n) { return stgQueryNode(n).then(function(o) { return { n: n, o: o }; }); }));
+            parts.forEach(function(x) { Object.keys(x.o).forEach(function(d) { if (res[d]) res[d][x.n] = x.o[d]; }); });
+            STG_DESTS.forEach(function(d) { ['TLC1', 'QYY7'].forEach(function(n) { if (res[d][n] === null && STG_DESTS_BY_NODE[n].indexOf(d) >= 0) res[d][n] = 0; }); });
+            stgData = res;
+            stgLastTime = new Date().toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        } catch (e) { stgError = (e && e.message) ? e.message : 'Error'; console.warn('[OB FCLM] STG:', e); }
+        stgBusy = false;
+        stgRender();
+    }
+    function stgUrl(node, d) { return STG_TANTEI + '?nodeId=' + node + '&searchType=Container&searchId=STG-' + d; }
+    function stgToast(msg) {
+        let t = document.getElementById('obstg-toast');
+        if (!t) { t = document.createElement('div'); t.id = 'obstg-toast'; t.style.cssText = 'position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:rgba(28,28,30,0.96);color:#f5f5f7;padding:9px 18px;border-radius:980px;font:600 12px -apple-system,Segoe UI,sans-serif;z-index:2147483000;border:1px solid rgba(255,255,255,0.12);transition:opacity .25s ease;opacity:0;pointer-events:none;'; document.body.appendChild(t); }
+        t.textContent = msg; t.style.opacity = '1'; clearTimeout(t._h); t._h = setTimeout(function() { t.style.opacity = '0'; }, 2200);
+    }
+    function stgCopy() {
+        if (!stgData) { stgToast('No hay datos'); return; }
+        let tx = 'OB Stages\nDestino\tSTG TLC1\tSTG QYY7\n', a = 0, b = 0;
+        STG_DESTS.forEach(function(d) { const x = stgData[d].TLC1, y = stgData[d].QYY7; a += x || 0; b += y || 0; tx += d + '\t' + (x === null ? '-' : x) + '\t' + (y === null ? '-' : y) + '\n'; });
+        tx += 'TOTAL\t' + a + '\t' + b + '\nActualizado: ' + new Date().toLocaleString('es-MX') + '\n';
+        if (navigator.clipboard) navigator.clipboard.writeText(tx).then(function() { stgToast('Copiado'); }, function() { stgToast('No se pudo copiar'); });
+    }
+    function stgRender() {
+        const p = document.getElementById('obstg-panel'); if (!p) return;
+        const body = p.querySelector('#obstg-body'), sub = p.querySelector('#obstg-sub'), rb = p.querySelector('#obstg-refresh');
+        if (rb) { rb.disabled = stgBusy; rb.style.opacity = stgBusy ? '0.6' : '1'; }
+        if (stgBusy && !stgData) { body.innerHTML = ptLoadingHTML(); sub.textContent = 'Consultando\u2026'; return; }
+        if (stgBusy) { body.style.opacity = '0.5'; sub.textContent = 'Actualizando\u2026'; return; }
+        body.style.opacity = '1';
+        if (stgError && !stgData) { body.innerHTML = '<div class="obpt-loading">No se pudieron obtener los datos (' + stgError + ').</div>'; sub.textContent = 'Error al actualizar'; return; }
+        if (!stgData) { body.innerHTML = ptLoadingHTML(); return; }
+        let a = 0, b = 0, rows = '';
+        STG_DESTS.forEach(function(d) {
+            const x = stgData[d].TLC1, y = stgData[d].QYY7; a += x || 0; b += y || 0;
+            const cell = function(v, n) { if (v === null) return '<td style="color:#48484a;">\u2014</td>'; return '<td><a href="' + stgUrl(n, d) + '" target="_blank" rel="noopener" class="obstg-n ' + (v > 0 ? 'on' : 'off') + '">' + v + '</a></td>'; };
+            rows += '<tr><td style="font-weight:700;">' + d + '</td>' + cell(x, 'TLC1') + cell(y, 'QYY7') + '</tr>';
+        });
+        body.innerHTML = '<table><thead><tr><th>Destino</th><th>STG TLC1</th><th>STG QYY7</th></tr></thead><tbody>' + rows +
+            '<tr class="obstg-total"><td>TOTAL</td><td>' + a + '</td><td>' + b + '</td></tr></tbody></table>';
+        sub.textContent = (stgError ? 'Error al actualizar \u00B7 datos de ' : 'Actualizado ') + stgLastTime;
+    }
+    function stgPanel() {
+        let p = document.getElementById('obstg-panel'); if (p) return p;
+        ptInjectStyles();
+        p = document.createElement('div'); p.id = 'obstg-panel';
+        p.style.cssText = 'position:fixed;left:12px;top:80px;width:min(380px,calc(100vw - 24px));z-index:99999;display:none;background:rgba(10,10,12,0.94);backdrop-filter:blur(28px) saturate(180%);-webkit-backdrop-filter:blur(28px) saturate(180%);border:1px solid rgba(255,255,255,0.10);border-radius:18px;box-shadow:0 24px 60px rgba(0,0,0,0.55);color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Inter,Roboto,sans-serif;overflow:hidden;transform-origin:top left;';
+        const ib = 'width:26px;height:26px;border:none;border-radius:50%;background:rgba(255,255,255,0.08);color:#f5f5f7;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0;font-size:12px;transition:background .15s ease;';
+        p.innerHTML =
+            '<div id="obstg-head" title="Arrastra para mover" style="cursor:grab;user-select:none;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,0.07);">' +
+              '<div style="display:flex;align-items:center;gap:10px;min-width:0;"><span style="width:30px;height:30px;border-radius:9px;display:flex;align-items:center;justify-content:center;font-size:15px;background:linear-gradient(135deg,#ff9f0a,#ff453a);box-shadow:0 4px 14px rgba(255,159,10,0.35);">\u2708\uFE0F</span>' +
+              '<div style="min-width:0;"><div style="font-weight:600;font-size:13.5px;">OB Stages</div><div id="obstg-sub" style="color:#8e8e93;font-size:10.5px;white-space:nowrap;"></div></div></div>' +
+              '<div style="display:flex;gap:6px;"><button id="obstg-copy" title="Copiar" style="' + ib + '">\uD83D\uDCCB</button><button id="obstg-refresh" title="Actualizar" style="' + ib + '">\u21BB</button><button id="obstg-close" title="Cerrar" style="' + ib + '">\u2715</button></div></div>' +
+            '<div id="obstg-body" style="padding:8px 12px 12px;max-height:calc(100vh - 160px);overflow:auto;transition:opacity .2s ease;"></div>';
+        document.body.appendChild(p);
+        p.querySelectorAll('button').forEach(function(b) { b.addEventListener('mouseenter', function() { b.style.background = '#0a84ff'; }); b.addEventListener('mouseleave', function() { b.style.background = 'rgba(255,255,255,0.08)'; }); });
+        p.querySelector('#obstg-refresh').addEventListener('click', stgRefresh);
+        p.querySelector('#obstg-copy').addEventListener('click', stgCopy);
+        p.querySelector('#obstg-close').addEventListener('click', stgClose);
+        // arrastrar + guardar posición
+        const head = p.querySelector('#obstg-head'); let drag = null;
+        head.addEventListener('mousedown', function(e) { if (e.button !== 0 || e.target.closest('button')) return; const r = p.getBoundingClientRect(); drag = { dx: e.clientX - r.left, dy: e.clientY - r.top }; head.style.cursor = 'grabbing'; document.body.style.userSelect = 'none'; e.preventDefault(); });
+        document.addEventListener('mousemove', function(e) { if (!drag) return; p.style.left = Math.max(0, Math.min(window.innerWidth - 120, e.clientX - drag.dx)) + 'px'; p.style.top = Math.max(0, Math.min(window.innerHeight - 60, e.clientY - drag.dy)) + 'px'; });
+        document.addEventListener('mouseup', function() { if (!drag) return; drag = null; head.style.cursor = 'grab'; document.body.style.userSelect = ''; ptSave(STG_KEY_POS, { left: parseInt(p.style.left, 10) || 0, top: parseInt(p.style.top, 10) || 0 }); });
+        return p;
+    }
+    function stgOpen() {
+        const p = stgPanel(); const pos = ptLoad(STG_KEY_POS, null);
+        if (pos && typeof pos.left === 'number') { p.style.left = Math.min(pos.left, Math.max(0, window.innerWidth - 120)) + 'px'; p.style.top = Math.min(pos.top, Math.max(0, window.innerHeight - 60)) + 'px'; }
+        else { const ban = document.getElementById('fclm-banner'); p.style.top = (ban ? Math.round(ban.getBoundingClientRect().bottom + 8) : 80) + 'px'; }
+        p.style.transition = 'none'; p.style.display = 'block'; p.style.opacity = '0'; p.style.transform = 'translateY(-14px) scale(0.92)'; p.style.filter = 'blur(8px)';
+        void p.offsetWidth;
+        p.style.transition = 'opacity .32s ease, transform .5s cubic-bezier(.34,1.56,.64,1), filter .32s ease';
+        p.style.opacity = '1'; p.style.transform = 'translateY(0) scale(1)'; p.style.filter = 'blur(0)';
+        stgRender(); stgRefresh(); stgSyncBtn();
+    }
+    function stgClose() {
+        const p = document.getElementById('obstg-panel'); if (!p) return;
+        p.style.transition = 'opacity .22s ease, transform .26s cubic-bezier(.4,0,1,1), filter .22s ease';
+        p.style.opacity = '0'; p.style.transform = 'translateY(-10px) scale(0.95)'; p.style.filter = 'blur(6px)';
+        setTimeout(function() { p.style.display = 'none'; stgSyncBtn(); }, 270);
+    }
+    function stgIsOpen() { const p = document.getElementById('obstg-panel'); return !!p && p.style.display !== 'none' && p.style.opacity !== '0'; }
+    function stgToggle() { if (stgIsOpen()) stgClose(); else stgOpen(); }
+    function stgSyncBtn() {
+        const b = document.getElementById('obstg-btn'); if (!b) return;
+        const on = stgIsOpen();
+        b.style.background = on ? '#0a84ff' : 'rgba(255,255,255,0.07)'; b.style.color = on ? '#fff' : '#f5f5f7';
+    }
+
     // ---------- integración con ⚙️ Configuración del OB ----------
-    function ptSettingsHTML() {
+    // Devuelve un objeto con las tarjetas de configuración agrupadas: { plan, turno, refresh, breaks }
+    function ptSettingsParts() {
         const plan = ptCargarPlan(), cfg = ptCargarConfig();
-        const sec = function(t, c) { return '<div style="margin-bottom:12px;"><div style="color:' + (c || '#8e8e93') + ';font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:1px;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.08);margin-bottom:6px;">' + t + '</div>'; };
+        const card = function(ico, titulo, color, cuerpo, extra) {
+            return '<div class="obcfg-card"' + (extra || '') + '><div class="obcfg-ct" style="--cc:' + (color || '#0a84ff') + ';"><span class="obcfg-ci">' + ico + '</span>' + titulo + '</div>' + cuerpo + '</div>';
+        };
         const inp = 'background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.10);border-radius:8px;color:#f5f5f7;padding:4px 7px;font-size:11px;text-align:center;font-family:inherit;color-scheme:dark;';
-        const fila = function(lbl, ctrl) { return '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid rgba(255,255,255,0.05);"><span style="font-size:11px;font-weight:600;">' + lbl + '</span>' + ctrl + '</div>'; };
+        const fila = function(lbl, ctrl) { return '<div class="obcfg-row"><span class="obcfg-lb">' + lbl + '</span>' + ctrl + '</div>'; };
         const hm = function(o) { return ptPad(o.h) + ':' + ptPad(o.m); };
-        let h = '';
+        const out = { plan: '', turno: '', refresh: '', breaks: '' };
+
         Object.keys(PT.nodos).forEach(function(nk) {
-            h += sec('Avance al Plan \u00B7 ' + nk, nk === 'TLC1' ? '#0073bb' : '#7b2d8b');
+            let c = '';
             PT.nodos[nk].flujos.forEach(function(f) {
                 const v = plan[nk] && plan[nk][f.id] ? plan[nk][f.id] : '';
-                h += fila(f.label + ' <span style="color:#8e8e93;font-weight:500;">(' + (f.unidad || 'units') + ')</span>', '<input type="number" min="0" step="1" data-pt-plan="' + nk + ':' + f.id + '" value="' + v + '" placeholder="Plan" style="width:90px;' + inp + '">');
+                c += fila(f.label + ' <span class="obcfg-un">(' + (f.unidad || 'units') + ')</span>', '<input type="number" min="0" step="1" data-pt-plan="' + nk + ':' + f.id + '" value="' + v + '" placeholder="Plan" style="width:90px;' + inp + '">');
             });
-            h += '</div>';
+            out.plan += card('\uD83D\uDCC8', 'Plan del turno \u00B7 ' + nk, nk === 'TLC1' ? '#0073bb' : '#7b2d8b', c);
         });
-        h += sec('Turno');
-        h += fila('Detecci\u00F3n autom\u00E1tica', '<input type="checkbox" id="obpt-auto" ' + (!cfg.turnoManual ? 'checked' : '') + ' style="width:16px;height:16px;accent-color:#0a84ff;cursor:pointer;">');
-        h += '<div id="obpt-manual" style="' + (cfg.turnoManual ? '' : 'display:none;') + '">';
-        h += fila('Tipo de turno', '<select id="obpt-tipo" style="' + inp + '"><option value="day"' + (cfg.manualTurnoTipo === 'day' ? ' selected' : '') + '>Day Shift</option><option value="night"' + (cfg.manualTurnoTipo === 'night' ? ' selected' : '') + '>Night Shift</option></select>');
-        h += fila('Inicio', '<input type="datetime-local" id="obpt-ini" value="' + (cfg.manualInicio || '') + '" style="' + inp + '">');
-        h += fila('Fin', '<input type="datetime-local" id="obpt-fin" value="' + (cfg.manualFin || '') + '" style="' + inp + '">');
-        h += '</div></div>';
-        h += sec('Auto-refresh y sem\u00E1foro');
+
+        let t = fila('Detecci\u00F3n autom\u00E1tica', '<input type="checkbox" id="obpt-auto" ' + (!cfg.turnoManual ? 'checked' : '') + ' style="width:16px;height:16px;accent-color:#0a84ff;cursor:pointer;">');
+        t += '<div id="obpt-manual" style="' + (cfg.turnoManual ? '' : 'display:none;') + '">';
+        t += fila('Tipo de turno', '<select id="obpt-tipo" style="' + inp + '"><option value="day"' + (cfg.manualTurnoTipo === 'day' ? ' selected' : '') + '>Day Shift</option><option value="night"' + (cfg.manualTurnoTipo === 'night' ? ' selected' : '') + '>Night Shift</option></select>');
+        t += fila('Inicio', '<input type="datetime-local" id="obpt-ini" value="' + (cfg.manualInicio || '') + '" style="' + inp + '">');
+        t += fila('Fin', '<input type="datetime-local" id="obpt-fin" value="' + (cfg.manualFin || '') + '" style="' + inp + '">');
+        t += '</div>';
+        out.turno = card('\uD83D\uDD52', 'Turno', '#0a84ff', t);
+
         const ar = arLoad();
-        h += fila('Auto-refresh (todo el tamper)', '<input type="checkbox" id="obpt-ar-on" ' + (ar.on ? 'checked' : '') + ' style="width:16px;height:16px;accent-color:#0a84ff;cursor:pointer;">');
-        h += fila('Actualizar cada (minutos)', '<span style="display:flex;align-items:center;gap:6px;"><input type="number" id="obpt-ar-min" min="1" max="240" step="1" value="' + ar.minutes + '" style="width:70px;' + inp + '"><span style="color:#8e8e93;font-size:10px;">min</span></span>');
-        h += fila('<span style="color:#30d158;">\u25CF</span> Verde \u2265 (% del esperado)', '<input type="number" id="obpt-verde" min="1" max="200" value="' + PT.semaforo.verde + '" style="width:70px;' + inp + '">');
-        h += fila('<span style="color:#ff9f0a;">\u25CF</span> Amarillo \u2265 (% del esperado)', '<input type="number" id="obpt-amarillo" min="1" max="200" value="' + PT.semaforo.amarillo + '" style="width:70px;' + inp + '">');
-        h += '</div>';
+        let r = fila('Auto-refresh (todo el tamper)', '<input type="checkbox" id="obpt-ar-on" ' + (ar.on ? 'checked' : '') + ' style="width:16px;height:16px;accent-color:#0a84ff;cursor:pointer;">');
+        r += fila('Actualizar cada', '<span style="display:flex;align-items:center;gap:6px;"><input type="number" id="obpt-ar-min" min="1" max="240" step="1" value="' + ar.minutes + '" style="width:64px;' + inp + '"><span class="obcfg-un">min</span></span>');
+        out.refresh = card('\uD83D\uDD04', 'Auto-refresh', '#30d158', r);
+
+        let sm = fila('<span style="color:#30d158;">\u25CF</span> Verde \u2265 (% del esperado)', '<input type="number" id="obpt-verde" min="1" max="200" value="' + PT.semaforo.verde + '" style="width:64px;' + inp + '">');
+        sm += fila('<span style="color:#ff9f0a;">\u25CF</span> Amarillo \u2265 (% del esperado)', '<input type="number" id="obpt-amarillo" min="1" max="200" value="' + PT.semaforo.amarillo + '" style="width:64px;' + inp + '">');
+        out.refresh += card('\uD83D\uDEA6', 'Sem\u00E1foro', '#ff9f0a', sm);
+
         ['night', 'day'].forEach(function(k) {
-            const b = PT.turnos[k].breaks;
-            h += sec('Breaks \u00B7 ' + PT.turnos[k].nombre);
+            const b = PT.turnos[k].breaks; let c = '';
             [0, 1].forEach(function(i) {
-                h += fila('Break ' + (i + 1), '<span style="display:flex;gap:6px;align-items:center;"><input type="time" id="obpt-' + k + '-b' + i + '-ini" value="' + hm(b[i].inicio) + '" style="' + inp + '"><span style="color:#8e8e93;">\u2192</span><input type="time" id="obpt-' + k + '-b' + i + '-fin" value="' + hm(b[i].fin) + '" style="' + inp + '"></span>');
+                c += fila('Break ' + (i + 1), '<span style="display:flex;gap:6px;align-items:center;"><input type="time" id="obpt-' + k + '-b' + i + '-ini" value="' + hm(b[i].inicio) + '" style="' + inp + '"><span style="color:#8e8e93;">\u2192</span><input type="time" id="obpt-' + k + '-b' + i + '-fin" value="' + hm(b[i].fin) + '" style="' + inp + '"></span>');
             });
-            h += '</div>';
+            out.breaks += card(k === 'night' ? '\uD83C\uDF19' : '\u2600\uFE0F', 'Breaks \u00B7 ' + PT.turnos[k].nombre, k === 'night' ? '#5e5ce6' : '#ff9f0a', c);
         });
-        return h;
+        return out;
     }
+
+    // Compatibilidad: HTML plano de todo el tracker (lo usa el editor ✎ del panel)
+    function ptSettingsHTML() {
+        const q = ptSettingsParts();
+        return '<div class="obcfg-flat">' + q.plan + q.turno + q.refresh + q.breaks + '</div>';
+    }
+
     function ptBindSettings(ov) {
         const auto = ov.querySelector('#obpt-auto'), box = ov.querySelector('#obpt-manual');
         if (auto && box) auto.addEventListener('change', function() { box.style.display = auto.checked ? 'none' : ''; });
@@ -1946,43 +2246,39 @@
 
     // ============= CENTRALIZED SETTINGS PANEL =============
     function openSettingsPanel() {
+        ptInjectStyles();
         const existing = document.getElementById('fclm-settings-overlay');
         if (existing) existing.remove();
 
         const overlay = document.createElement('div');
         overlay.id = 'fclm-settings-overlay';
-        overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.45);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);z-index:100000;display:flex;align-items:center;justify-content:center;';
+        overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);z-index:100000;display:flex;align-items:center;justify-content:center;padding:16px;';
 
         const modal = document.createElement('div');
-        modal.style.cssText = 'background:rgba(10,10,12,0.97);border:1px solid rgba(255,255,255,0.10);border-radius:16px;padding:18px;width:480px;max-height:80vh;overflow-y:auto;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;box-shadow:0 24px 60px rgba(0,0,0,0.55);';
+        modal.style.cssText = 'background:rgba(10,10,12,0.97);border:1px solid rgba(255,255,255,0.10);border-radius:18px;width:min(1180px,96vw);height:min(640px,90vh);display:flex;flex-direction:column;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;box-shadow:0 30px 80px rgba(0,0,0,0.6);overflow:hidden;';
 
-        // Build config sections
+        // JPH / UPH y objetivos (misma lógica y mismas claves de siempre)
         const allConfigs = [
-            { wh: 'TLC1', title: 'JPH / UPH (TLC1)', items: [
+            { wh: 'TLC1', ico: '\u26A1', title: 'JPH / UPH \u00B7 TLC1', items: [
                 { label: 'RC Sort UPH', key: 'fclm_jph_tlc1_rc_sort', defaultVal: 220, type: 'single' },
                 { label: 'TO Palletize JPH', key: 'fclm_jph_tlc1_transfer_out', defaultVal: 55, type: 'single' },
                 { label: 'TO RWC JPH', key: 'fclm_jph_tlc1_to_rwc', defaultVal: 60, type: 'single' }
             ]},
-            { wh: 'QYY7', title: 'Objetivo de rate · Productividad (QYY7)', items: [
-                { label: 'Outbound (DA) – rate objetivo', key: 'fclm_target_qyy7_da', defaultVal: 141, type: 'single' },
-                { label: 'Throughput – rate objetivo', key: 'fclm_target_qyy7_throughput', defaultVal: 131, type: 'single' }
-            ]},
-            { wh: 'QYY7', title: 'JPH (QYY7)', items: [
+            { wh: 'QYY7', ico: '\u26A1', title: 'JPH \u00B7 QYY7', items: [
                 { label: 'Transfer Out Pick', key: 'fclm_jph_qyy7_to_pick', defaultVal: 60, type: 'single' },
                 { label: 'Transfer Out (TO Palletize)', key: 'fclm_jph_qyy7_transfer_out', defaultVal: 60, type: 'single' }
+            ]},
+            { wh: 'QYY7', ico: '\uD83C\uDFAF', title: 'Objetivo de rate \u00B7 Productividad QYY7', items: [
+                { label: 'Outbound (DA) \u2013 rate objetivo', key: 'fclm_target_qyy7_da', defaultVal: 141, type: 'single' },
+                { label: 'Throughput \u2013 rate objetivo', key: 'fclm_target_qyy7_throughput', defaultVal: 131, type: 'single' }
             ]}
         ];
 
-        let html = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;"><span style="font-weight:600;font-size:15px;color:#f5f5f7;">\u2699\uFE0F Configuraci\u00F3n de JPH/UPH</span><span id="fclm-settings-close" style="cursor:pointer;font-size:20px;color:#8e8e93;transition:color 0.2s;">\u2715</span></div>';
-
-        allConfigs.forEach(section => {
+        function jphCard(section) {
             const whColor = section.wh === 'TLC1' ? '#0073bb' : '#7b2d8b';
-            html += '<div style="margin-bottom:12px;"><div style="color:' + whColor + ';font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:1px;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.08);margin-bottom:6px;">' + section.title + '</div>';
-
+            let c = '<div class="obcfg-card"><div class="obcfg-ct" style="--cc:' + whColor + ';"><span class="obcfg-ci">' + section.ico + '</span>' + section.title + '</div>';
             section.items.forEach(item => {
-                let currentVal = '';
-                let isManual = false;
-
+                let currentVal = '', isManual = false;
                 if (item.type === 'single') {
                     const saved = localStorage.getItem(item.key);
                     currentVal = saved || item.defaultVal || '';
@@ -1992,27 +2288,61 @@
                     isManual = saved.mode === 'manual';
                     currentVal = (saved.plans && saved.plans[item.subKey] != null) ? saved.plans[item.subKey] : (item.defaultVal || '');
                 }
-
                 const inputId = 'fclm-cfg-' + item.key.replace(/[^a-zA-Z0-9]/g, '') + '-' + (item.subKey || '').replace(/[^a-zA-Z0-9]/g, '');
-
-                html += '<div style="display:flex;align-items:center;justify-content:space-between;padding:5px 0;border-bottom:1px solid rgba(255,255,255,0.06);">';
-                html += '<span style="font-size:11px;font-weight:600;flex:1;">' + item.label + '</span>';
-                html += '<div style="display:flex;align-items:center;gap:6px;">';
-                html += '<label style="display:flex;align-items:center;gap:3px;font-size:9px;color:' + (isManual ? '#8e8e93' : '#f5f5f7') + ';cursor:pointer;"><input type="radio" name="mode-' + inputId + '" value="auto" ' + (!isManual ? 'checked' : '') + ' class="fclm-cfg-mode" data-input="' + inputId + '" style="accent-color:#0a84ff;width:12px;height:12px;" />Auto</label>';
-                html += '<label style="display:flex;align-items:center;gap:3px;font-size:9px;color:' + (isManual ? '#f5f5f7' : '#8e8e93') + ';cursor:pointer;"><input type="radio" name="mode-' + inputId + '" value="manual" ' + (isManual ? 'checked' : '') + ' class="fclm-cfg-mode" data-input="' + inputId + '" style="accent-color:#0a84ff;width:12px;height:12px;" />Manual</label>';
-                html += '<input type="number" id="' + inputId + '" value="' + currentVal + '" data-key="' + item.key + '" data-subkey="' + (item.subKey || '') + '" data-type="' + item.type + '" data-default="' + (item.defaultVal || '') + '" style="width:65px;background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.10);border-radius:8px;color:#f5f5f7;padding:4px 7px;font-size:11px;text-align:center;' + (!isManual ? 'opacity:0.3;pointer-events:none;' : '') + '" />';
-                html += '</div></div>';
+                c += '<div class="obcfg-row">';
+                c += '<span class="obcfg-lb">' + item.label + '</span>';
+                c += '<div style="display:flex;align-items:center;gap:6px;">';
+                c += '<label style="display:flex;align-items:center;gap:3px;font-size:9px;color:' + (isManual ? '#8e8e93' : '#f5f5f7') + ';cursor:pointer;"><input type="radio" name="mode-' + inputId + '" value="auto" ' + (!isManual ? 'checked' : '') + ' class="fclm-cfg-mode" data-input="' + inputId + '" style="accent-color:#0a84ff;width:12px;height:12px;" />Auto</label>';
+                c += '<label style="display:flex;align-items:center;gap:3px;font-size:9px;color:' + (isManual ? '#f5f5f7' : '#8e8e93') + ';cursor:pointer;"><input type="radio" name="mode-' + inputId + '" value="manual" ' + (isManual ? 'checked' : '') + ' class="fclm-cfg-mode" data-input="' + inputId + '" style="accent-color:#0a84ff;width:12px;height:12px;" />Manual</label>';
+                c += '<input type="number" id="' + inputId + '" value="' + currentVal + '" data-key="' + item.key + '" data-subkey="' + (item.subKey || '') + '" data-type="' + item.type + '" data-default="' + (item.defaultVal || '') + '" style="width:62px;background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.10);border-radius:8px;color:#f5f5f7;padding:4px 7px;font-size:11px;text-align:center;' + (!isManual ? 'opacity:0.3;pointer-events:none;' : '') + '" />';
+                c += '</div></div>';
             });
+            return c + '</div>';
+        }
 
-            html += '</div>';
+        const parts = ptSettingsParts();
+        const tabs = [
+            { id: 'plan',    ico: '\uD83D\uDCC8', name: 'Plan del turno',   html: parts.plan },
+            { id: 'rate',    ico: '\u26A1',       name: 'JPH / UPH y metas', html: allConfigs.map(jphCard).join('') },
+            { id: 'turno',   ico: '\uD83D\uDD52', name: 'Turno y breaks',   html: parts.turno + parts.breaks },
+            { id: 'refresh', ico: '\uD83D\uDD04', name: 'Refresh y sem\u00E1foro', html: parts.refresh }
+        ];
+
+        let html = '<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 18px 10px;">' +
+                     '<div style="display:flex;align-items:center;gap:10px;"><span style="width:32px;height:32px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:16px;background:linear-gradient(135deg,#0a84ff,#5e5ce6);box-shadow:0 4px 14px rgba(10,132,255,0.35);">\u2699\uFE0F</span>' +
+                     '<div><div style="font-weight:700;font-size:16px;letter-spacing:-0.2px;">Configuraci\u00F3n</div><div style="color:#8e8e93;font-size:10.5px;">OB FCLM Report \u00B7 v' + SCRIPT_VERSION + '</div></div></div>' +
+                     '<span id="fclm-settings-close" title="Cerrar" style="cursor:pointer;width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,0.08);font-size:13px;color:#aeaeb2;transition:background .15s ease,color .15s ease;">\u2715</span></div>';
+        html += '<div id="obcfg-tabs" style="display:flex;gap:6px;padding:0 18px 10px;border-bottom:1px solid rgba(255,255,255,0.08);flex-wrap:wrap;">';
+        tabs.forEach((t, i) => {
+            html += '<button type="button" class="obcfg-tab" data-tab="' + t.id + '" style="display:inline-flex;align-items:center;gap:7px;padding:7px 16px;border:1px solid ' + (i === 0 ? '#0a84ff' : 'rgba(255,255,255,0.10)') + ';border-radius:980px;background:' + (i === 0 ? '#0a84ff' : 'rgba(255,255,255,0.06)') + ';color:' + (i === 0 ? '#fff' : '#f5f5f7') + ';font-size:12px;font-weight:600;font-family:inherit;cursor:pointer;transition:background .15s ease,color .15s ease;"><span>' + t.ico + '</span>' + t.name + '</button>';
         });
-
-        html += ptSettingsHTML();
-        html += '<div style="display:flex;gap:8px;margin-top:14px;"><button id="fclm-settings-save" style="flex:1;padding:8px;background:#0a84ff;border:none;border-radius:980px;color:#fff;font-weight:600;font-size:12px;cursor:pointer;transition:background .15s ease;">Guardar</button><button id="fclm-settings-reset" style="padding:8px 16px;background:rgba(255,255,255,0.08);border:none;border-radius:980px;color:#ff9f0a;font-weight:600;font-size:12px;cursor:pointer;">Resetear</button><button id="fclm-settings-cancel" style="flex:1;padding:8px;background:rgba(255,255,255,0.08);border:none;border-radius:980px;color:#aeaeb2;font-weight:600;font-size:12px;cursor:pointer;">Cancelar</button></div>';
+        html += '</div>';
+        html += '<div style="flex:1;overflow:auto;padding:14px 18px;">';
+        tabs.forEach((t, i) => {
+            html += '<div class="obcfg-pane" data-pane="' + t.id + '" style="display:' + (i === 0 ? 'grid' : 'none') + ';grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;align-items:start;">' + t.html + '</div>';
+        });
+        html += '</div>';
+        html += '<div style="display:flex;gap:8px;padding:12px 18px;border-top:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.02);"><button id="fclm-settings-save" style="flex:2;padding:9px;background:#0a84ff;border:none;border-radius:980px;color:#fff;font-weight:600;font-size:12.5px;cursor:pointer;transition:background .15s ease;">Guardar</button><button id="fclm-settings-reset" style="padding:9px 18px;background:rgba(255,255,255,0.08);border:none;border-radius:980px;color:#ff9f0a;font-weight:600;font-size:12.5px;cursor:pointer;">Resetear</button><button id="fclm-settings-cancel" style="flex:1;padding:9px;background:rgba(255,255,255,0.08);border:none;border-radius:980px;color:#aeaeb2;font-weight:600;font-size:12.5px;cursor:pointer;">Cancelar</button></div>';
 
         modal.innerHTML = html;
         overlay.appendChild(modal);
         document.body.appendChild(overlay);
+
+        // Pestañas
+        overlay.querySelectorAll('.obcfg-tab').forEach(tb => {
+            tb.addEventListener('mouseenter', () => { if (tb.dataset.on !== '1') { tb.style.background = 'rgba(10,132,255,0.35)'; } });
+            tb.addEventListener('mouseleave', () => { if (tb.dataset.on !== '1') { tb.style.background = 'rgba(255,255,255,0.06)'; } });
+            tb.addEventListener('click', () => {
+                overlay.querySelectorAll('.obcfg-tab').forEach(o => {
+                    const on = o === tb; o.dataset.on = on ? '1' : '0';
+                    o.style.background = on ? '#0a84ff' : 'rgba(255,255,255,0.06)';
+                    o.style.borderColor = on ? '#0a84ff' : 'rgba(255,255,255,0.10)';
+                    o.style.color = on ? '#fff' : '#f5f5f7';
+                });
+                overlay.querySelectorAll('.obcfg-pane').forEach(pn => { pn.style.display = pn.dataset.pane === tb.dataset.tab ? 'grid' : 'none'; });
+            });
+        });
+        overlay.querySelector('.obcfg-tab').dataset.on = '1';
 
         // Mode toggles
         ptBindSettings(overlay);
