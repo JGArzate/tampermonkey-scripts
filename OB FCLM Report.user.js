@@ -2,8 +2,8 @@
 // ==UserScript==
 // @name         OB FCLM Report
 // @namespace    http://tampermonkey.net/
-// @version      4.2
-// @description  v4.2: Botón OB Stages (token por fetch, sin búsqueda), verificación de carga de ambos nodos con reintentos, refresh manual y auto-refresh a 10 min
+// @version      4.5
+// @description  v4.5: Copiar OB Stages como texto plano ordenado (una línea por destino, sin bloque de código)
 // @author       Jorge Gomez (Jrgmz)
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=QYY7*
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=TLC1*
@@ -19,7 +19,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '4.2';
+    const SCRIPT_VERSION = '4.5';
 
     const CURRENT_WH = new URLSearchParams(window.location.search).get('warehouseId') || '';
 
@@ -1155,6 +1155,7 @@
     function arRunNow() {
         initBanner();                                  // banner + productividad (solo se redibuja si cambian los datos)
         if (typeof ptView !== 'undefined' && ptView && !ptEditing) ptRefresh();   // panel Avance/Performance si está abierto
+        if (typeof stgIsOpen === 'function' && stgIsOpen()) stgRefresh();          // panel OB Stages si está abierto
     }
     function arStart() {
         if (arTimer) { clearInterval(arTimer); arTimer = null; }
@@ -1569,6 +1570,10 @@
             '.obcfg-lb{font-size:11px;font-weight:600;color:#f5f5f7;}' +
             '.obcfg-un{color:#8e8e93;font-weight:500;font-size:10px;}' +
             '.obcfg-flat{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px;}' +
+            '.obcfg-group{margin-bottom:16px;}' +
+            '.obcfg-gt{display:flex;align-items:center;gap:9px;font-size:13px;font-weight:800;letter-spacing:1.2px;text-transform:uppercase;color:#f5f5f7;margin:2px 2px 9px;}' +
+            '.obcfg-gt i{flex:1;height:2px;border-radius:2px;background:linear-gradient(90deg,var(--gc),transparent);}' +
+            '.obcfg-gi{width:26px;height:26px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;font-size:14px;background:color-mix(in srgb,var(--gc) 22%,transparent);}' +
             '#obstg-panel table{width:100%;border-collapse:separate;border-spacing:0;font-size:12px;}' +
             '#obstg-panel th{color:#8e8e93;font-weight:600;font-size:10px;text-align:center;padding:5px 6px;border-bottom:1px solid rgba(255,255,255,0.08);position:sticky;top:0;background:rgba(10,10,12,0.96);}' +
             '#obstg-panel th:first-child,#obstg-panel td:first-child{text-align:left;}' +
@@ -1975,12 +1980,23 @@
         if (!t) { t = document.createElement('div'); t.id = 'obstg-toast'; t.style.cssText = 'position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:rgba(28,28,30,0.96);color:#f5f5f7;padding:9px 18px;border-radius:980px;font:600 12px -apple-system,Segoe UI,sans-serif;z-index:2147483000;border:1px solid rgba(255,255,255,0.12);transition:opacity .25s ease;opacity:0;pointer-events:none;'; document.body.appendChild(t); }
         t.textContent = msg; t.style.opacity = '1'; clearTimeout(t._h); t._h = setTimeout(function() { t.style.opacity = '0'; }, 2200);
     }
+    // Copia como TEXTO PLANO para Slack (sin bloque de código): una línea por destino, con negritas y separadores.
+    // Slack usa letra proporcional en texto normal, así que no se alinean columnas con espacios: se ordena por línea.
     function stgCopy() {
         if (!stgData) { stgToast('No hay datos'); return; }
-        let tx = 'OB Stages\nDestino\tSTG TLC1\tSTG QYY7\n', a = 0, b = 0;
-        STG_DESTS.forEach(function(d) { const x = stgData[d].TLC1, y = stgData[d].QYY7; a += x || 0; b += y || 0; tx += d + '\t' + (x === null ? '-' : x) + '\t' + (y === null ? '-' : y) + '\n'; });
-        tx += 'TOTAL\t' + a + '\t' + b + '\nActualizado: ' + new Date().toLocaleString('es-MX') + '\n';
-        if (navigator.clipboard) navigator.clipboard.writeText(tx).then(function() { stgToast('Copiado'); }, function() { stgToast('No se pudo copiar'); });
+        const fv = function(v) { return (v === null || v === undefined) ? '\u2013' : String(v); };
+        let a = 0, b = 0;
+        STG_DESTS.forEach(function(d) { a += stgData[d].TLC1 || 0; b += stgData[d].QYY7 || 0; });
+        const hora = new Date().toLocaleString('es-MX', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+        const L = ['\u2708\uFE0F *OB STAGES* \u00B7 ' + hora, ''];
+        STG_DESTS.forEach(function(d) {
+            L.push('\u25AA\uFE0F *' + d + '*   \u00B7   TLC1 *' + fv(stgData[d].TLC1) + '*   |   QYY7 *' + fv(stgData[d].QYY7) + '*');
+        });
+        L.push('');
+        L.push('\uD83D\uDCE6 *TOTAL*   \u00B7   TLC1 *' + a + '*   |   QYY7 *' + b + '*   \u2192   *' + (a + b) + '*');
+        const tx = L.join('\n');
+        if (navigator.clipboard) navigator.clipboard.writeText(tx).then(function() { stgToast('Copiado para Slack'); }, function() { stgToast('No se pudo copiar'); });
+        else stgToast('No se pudo copiar');
     }
     function stgRender() {
         const p = document.getElementById('obstg-panel'); if (!p) return;
@@ -2301,25 +2317,24 @@
         }
 
         const parts = ptSettingsParts();
-        const tabs = [
-            { id: 'plan',    ico: '\uD83D\uDCC8', name: 'Plan del turno',   html: parts.plan },
-            { id: 'rate',    ico: '\u26A1',       name: 'JPH / UPH y metas', html: allConfigs.map(jphCard).join('') },
-            { id: 'turno',   ico: '\uD83D\uDD52', name: 'Turno y breaks',   html: parts.turno + parts.breaks },
-            { id: 'refresh', ico: '\uD83D\uDD04', name: 'Refresh y sem\u00E1foro', html: parts.refresh }
+        // Misma fórmula del editor ✎ de Avance al Plan: todo en una sola vista, en tarjetas separadas.
+        // Cada grupo lleva su propio título y se acomoda en columnas según el ancho de la pantalla.
+        const grupos = [
+            { ico: '\uD83D\uDCC8', name: 'Plan del turno',            color: '#0a84ff', html: parts.plan },
+            { ico: '\u26A1',       name: 'JPH / UPH y metas',         color: '#ff9f0a', html: allConfigs.map(jphCard).join('') },
+            { ico: '\uD83D\uDD52', name: 'Turno y breaks',            color: '#5e5ce6', html: parts.turno + parts.breaks },
+            { ico: '\uD83D\uDD04', name: 'Refresh y sem\u00E1foro',   color: '#30d158', html: parts.refresh }
         ];
 
-        let html = '<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 18px 10px;">' +
+        let html = '<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 18px 12px;border-bottom:1px solid rgba(255,255,255,0.08);">' +
                      '<div style="display:flex;align-items:center;gap:10px;"><span style="width:32px;height:32px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:16px;background:linear-gradient(135deg,#0a84ff,#5e5ce6);box-shadow:0 4px 14px rgba(10,132,255,0.35);">\u2699\uFE0F</span>' +
                      '<div><div style="font-weight:700;font-size:16px;letter-spacing:-0.2px;">Configuraci\u00F3n</div><div style="color:#8e8e93;font-size:10.5px;">OB FCLM Report \u00B7 v' + SCRIPT_VERSION + '</div></div></div>' +
                      '<span id="fclm-settings-close" title="Cerrar" style="cursor:pointer;width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,0.08);font-size:13px;color:#aeaeb2;transition:background .15s ease,color .15s ease;">\u2715</span></div>';
-        html += '<div id="obcfg-tabs" style="display:flex;gap:6px;padding:0 18px 10px;border-bottom:1px solid rgba(255,255,255,0.08);flex-wrap:wrap;">';
-        tabs.forEach((t, i) => {
-            html += '<button type="button" class="obcfg-tab" data-tab="' + t.id + '" style="display:inline-flex;align-items:center;gap:7px;padding:7px 16px;border:1px solid ' + (i === 0 ? '#0a84ff' : 'rgba(255,255,255,0.10)') + ';border-radius:980px;background:' + (i === 0 ? '#0a84ff' : 'rgba(255,255,255,0.06)') + ';color:' + (i === 0 ? '#fff' : '#f5f5f7') + ';font-size:12px;font-weight:600;font-family:inherit;cursor:pointer;transition:background .15s ease,color .15s ease;"><span>' + t.ico + '</span>' + t.name + '</button>';
-        });
-        html += '</div>';
-        html += '<div style="flex:1;overflow:auto;padding:14px 18px;">';
-        tabs.forEach((t, i) => {
-            html += '<div class="obcfg-pane" data-pane="' + t.id + '" style="display:' + (i === 0 ? 'grid' : 'none') + ';grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;align-items:start;">' + t.html + '</div>';
+        html += '<div style="flex:1;overflow:auto;padding:14px 18px 6px;">';
+        grupos.forEach(function(g) {
+            html += '<div class="obcfg-group" style="--gc:' + g.color + ';">' +
+                      '<div class="obcfg-gt"><span class="obcfg-gi">' + g.ico + '</span>' + g.name + '<i></i></div>' +
+                      '<div class="obcfg-flat">' + g.html + '</div></div>';
         });
         html += '</div>';
         html += '<div style="display:flex;gap:8px;padding:12px 18px;border-top:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.02);"><button id="fclm-settings-save" style="flex:2;padding:9px;background:#0a84ff;border:none;border-radius:980px;color:#fff;font-weight:600;font-size:12.5px;cursor:pointer;transition:background .15s ease;">Guardar</button><button id="fclm-settings-reset" style="padding:9px 18px;background:rgba(255,255,255,0.08);border:none;border-radius:980px;color:#ff9f0a;font-weight:600;font-size:12.5px;cursor:pointer;">Resetear</button><button id="fclm-settings-cancel" style="flex:1;padding:9px;background:rgba(255,255,255,0.08);border:none;border-radius:980px;color:#aeaeb2;font-weight:600;font-size:12.5px;cursor:pointer;">Cancelar</button></div>';
@@ -2328,21 +2343,6 @@
         overlay.appendChild(modal);
         document.body.appendChild(overlay);
 
-        // Pestañas
-        overlay.querySelectorAll('.obcfg-tab').forEach(tb => {
-            tb.addEventListener('mouseenter', () => { if (tb.dataset.on !== '1') { tb.style.background = 'rgba(10,132,255,0.35)'; } });
-            tb.addEventListener('mouseleave', () => { if (tb.dataset.on !== '1') { tb.style.background = 'rgba(255,255,255,0.06)'; } });
-            tb.addEventListener('click', () => {
-                overlay.querySelectorAll('.obcfg-tab').forEach(o => {
-                    const on = o === tb; o.dataset.on = on ? '1' : '0';
-                    o.style.background = on ? '#0a84ff' : 'rgba(255,255,255,0.06)';
-                    o.style.borderColor = on ? '#0a84ff' : 'rgba(255,255,255,0.10)';
-                    o.style.color = on ? '#fff' : '#f5f5f7';
-                });
-                overlay.querySelectorAll('.obcfg-pane').forEach(pn => { pn.style.display = pn.dataset.pane === tb.dataset.tab ? 'grid' : 'none'; });
-            });
-        });
-        overlay.querySelector('.obcfg-tab').dataset.on = '1';
 
         // Mode toggles
         ptBindSettings(overlay);
