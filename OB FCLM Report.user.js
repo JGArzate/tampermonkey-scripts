@@ -2,15 +2,18 @@
 // ==UserScript==
 // @name         OB FCLM Report
 // @namespace    http://tampermonkey.net/
-// @version      4.6
-// @description  v4.6: Productividad (Outbound DA y Throughput) de TLC1 y QYY7 con la misma regla: rate 3ª, plan 4ª y Δ horas 6ª columna
+// @version      4.9
+// @description  v4.9: Selector Manual/Auto (excluyentes) para el plan de Avance al Plan y botón Cargar plan en la barra del panel
 // @author       Jorge Gomez (Jrgmz)
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=QYY7*
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=TLC1*
+// @require      https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js
+// @require      https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js
 // @grant        GM_xmlhttpRequest
 // @connect      raw.githubusercontent.com
 // @connect      github.com
 // @connect      trans-logistics.amazon.com
+// @connect      cdnjs.cloudflare.com
 // @run-at       document-idle
 // @updateURL    https://raw.githubusercontent.com/JGArzate/tampermonkey-scripts/main/OB%20FCLM%20Report.user.js
 // @downloadURL  https://raw.githubusercontent.com/JGArzate/tampermonkey-scripts/main/OB%20FCLM%20Report.user.js
@@ -19,7 +22,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '4.6';
+    const SCRIPT_VERSION = '4.9';
 
     const CURRENT_WH = new URLSearchParams(window.location.search).get('warehouseId') || '';
 
@@ -386,7 +389,7 @@
             if(m && jphVal != null){
                 const savedPlan = localStorage.getItem(cfg.key);
                 const plan = savedPlan ? parseFloat(savedPlan) : cfg.defaultPlan;
-                m.jph = Math.round(jphVal * 100) / 100;
+                m.jph = Math.round(jphVal);
                 m.jphPlan = plan;
                 m.jphKey = cfg.key;
                 m.jphDefault = cfg.defaultPlan;
@@ -483,8 +486,9 @@
 
     function fmt(v){ return v!=null ? v.toLocaleString() : '—'; }
     function fmtRound(v){ return v!=null ? Math.round(v).toLocaleString() : '—'; }
-    function fmtDelta(v){ if(v==null)return '—'; return (v>0?'+':'')+v.toLocaleString(); }
-    function fmtPct(v){ return v!=null ? v.toFixed(1)+'%' : '—'; }
+    function fmtDelta(v){ if(v==null)return '—'; const r=Math.round(v); return (r>0?'+':'')+r.toLocaleString(); }
+    function fmtPct(v){ return v!=null ? Math.round(v)+'%' : '—'; }
+    function fmtDen(v){ return v!=null ? Math.round(v).toLocaleString() : '\u2014'; }
 
 
     function buildLinkButtons(pn, whConfig) {
@@ -561,7 +565,7 @@
             if (hasCasesVol) {
                 const isTote = whConfig && whConfig.toteBlocks && whConfig.toteBlocks.includes(pn);
                 const cLabel = isTote ? 'Totes / Vol' : (isPallet ? 'Pallets / Vol' : 'Cases / Vol');
-                const denBlock = noDen ? '' : '<div style="text-align:center;min-width:0;"><div style="' + lbl + '">Den</div><div style="color:' + th.accent + ';font-weight:600;font-size:12px;white-space:nowrap;text-align:center;">' + (m.density != null ? m.density : '\u2014') + '</div></div>';
+                const denBlock = noDen ? '' : '<div style="text-align:center;min-width:0;"><div style="' + lbl + '">Den</div><div style="color:' + th.accent + ';font-weight:600;font-size:12px;white-space:nowrap;text-align:center;">' + fmtDen(m.density) + '</div></div>';
                 volHTML = `
                     <div style="text-align:center;min-width:0;">
                         <div style="${lbl}">${cLabel}</div>
@@ -577,7 +581,7 @@
                     </div>
                     <div style="text-align:center;min-width:0;">
                         <div style="${lbl}">Den</div>
-                        <div style="color:${th.accent};font-weight:600;font-size:12px;white-space:nowrap;text-align:center;">${m.density != null ? m.density : '\u2014'}</div>
+                        <div style="color:${th.accent};font-weight:600;font-size:12px;white-space:nowrap;text-align:center;">${fmtDen(m.density)}</div>
                     </div>
                 `;
             } else {
@@ -1592,6 +1596,7 @@
             body.dataset.view = 'editor';
             const ed = body.querySelector('#obpt-editor');
             ptBindSettings(ed);
+            ed.querySelectorAll('[data-wp-del]').forEach(function(b) { b.addEventListener('click', function() { if (confirm('\u00BFBorrar este plan semanal?')) { wpDelete(b.dataset.wpDel); ptCloseEditor(); ptOpenEditor(); } }); });
             ['#obpt-ed-save', '#obpt-ed-cancel'].forEach(function(id) {
                 const b = ed.querySelector(id);
                 b.addEventListener('mouseenter', function() { b.style.background = '#409cff'; b.style.color = '#fff'; });
@@ -1629,6 +1634,13 @@
                 '<div id="obpt-sub" style="color:#8e8e93;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div></div>' +
               '</div>' +
               '<div style="display:flex;align-items:center;gap:6px;">' +
+                '<div id="obpt-planctl" style="display:none;align-items:center;gap:6px;margin-right:4px;">' +
+                  '<div id="obpt-modesel" role="group" aria-label="Origen del plan" style="display:flex;padding:2px;border-radius:980px;background:rgba(255,255,255,0.08);position:relative;">' +
+                    '<button type="button" data-mode="manual" style="position:relative;z-index:1;border:none;background:transparent;color:#f5f5f7;font:600 11px/1 inherit;font-family:inherit;padding:5px 11px;border-radius:980px;cursor:pointer;transition:background .2s ease,color .2s ease;">\u270D\uFE0F Manual</button>' +
+                    '<button type="button" data-mode="auto" style="position:relative;z-index:1;border:none;background:transparent;color:#f5f5f7;font:600 11px/1 inherit;font-family:inherit;padding:5px 11px;border-radius:980px;cursor:pointer;transition:background .2s ease,color .2s ease;">\uD83D\uDCC4 Auto</button>' +
+                  '</div>' +
+                  '<button type="button" id="obpt-wp-btn" title="Cargar plan semanal (PDF, Excel o CSV)" style="display:none;align-items:center;gap:6px;border:1px solid rgba(10,132,255,0.55);background:rgba(10,132,255,0.14);color:#64b5ff;border-radius:980px;padding:5px 12px;font:600 11px/1 inherit;font-family:inherit;cursor:pointer;white-space:nowrap;transition:background .15s ease,color .15s ease;">\uD83D\uDCC4 Cargar plan</button>' +
+                '</div>' +
                 '<button id="obpt-edit" title="Editar plan y opciones" style="width:26px;height:26px;border:none;border-radius:50%;background:rgba(255,255,255,0.08);color:#f5f5f7;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0;transition:background .15s ease;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="display:block;"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>' +
                 '<button id="obpt-refresh" title="Actualizar" style="width:26px;height:26px;border:none;border-radius:50%;background:rgba(255,255,255,0.08);color:#f5f5f7;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0;transition:background .15s ease,transform .45s cubic-bezier(.4,0,.2,1);"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="display:block;"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>' +
                 '<button id="obpt-close" title="Cerrar" style="width:26px;height:26px;border:none;border-radius:50%;background:rgba(255,255,255,0.08);color:#f5f5f7;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0;transition:background .15s ease;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" style="display:block;"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg></button>' +
@@ -1637,6 +1649,18 @@
             '<div id="obpt-body" style="padding:10px 12px 12px;overflow:auto;transition:opacity .2s ease;"></div>';
         document.body.appendChild(p);
         const hov = function(b) { b.addEventListener('mouseenter', function() { b.style.background = '#0a84ff'; }); b.addEventListener('mouseleave', function() { b.style.background = 'rgba(255,255,255,0.08)'; }); };
+        p.querySelectorAll('#obpt-modesel button').forEach(function(b) {
+            b.addEventListener('mouseenter', function() { if (b.dataset.on !== '1') b.style.background = 'rgba(10,132,255,0.35)'; });
+            b.addEventListener('mouseleave', function() { if (b.dataset.on !== '1') b.style.background = 'transparent'; });
+            b.addEventListener('click', function() {
+                if (ptPlanMode() === b.dataset.mode) return;
+                ptSetPlanMode(b.dataset.mode); ptSyncPlanCtl();
+                if (ptEditing) { ptCloseEditor(); } else if (ptView === 'avance') ptRefresh();
+            });
+        });
+        const wpb = p.querySelector('#obpt-wp-btn');
+        wpb.addEventListener('mouseenter', function() { wpb.style.background = '#0a84ff'; wpb.style.color = '#fff'; });
+        wpb.addEventListener('mouseleave', function() { wpb.style.background = 'rgba(10,132,255,0.14)'; wpb.style.color = '#64b5ff'; });
         const rb = p.querySelector('#obpt-refresh'), cb = p.querySelector('#obpt-close'), eb = p.querySelector('#obpt-edit');
         hov(rb); hov(cb); hov(eb);
         eb.addEventListener('click', function() { if (ptEditing) ptCloseEditor(); else ptOpenEditor(); });
@@ -1697,6 +1721,17 @@
         });
         window.addEventListener('resize', function() { if (p.style.display !== 'none') ptPlace(p); });
     }
+    // Muestra los controles del plan solo en Avance al Plan y marca el modo activo; "Cargar plan" solo en Auto
+    function ptSyncPlanCtl() {
+        const p = document.getElementById('ob-pt-panel'); if (!p) return;
+        const ctl = p.querySelector('#obpt-planctl'), modo = ptPlanMode();
+        ctl.style.display = ptView === 'avance' ? 'flex' : 'none';
+        p.querySelectorAll('#obpt-modesel button').forEach(function(b) {
+            const on = b.dataset.mode === modo; b.dataset.on = on ? '1' : '0';
+            b.style.background = on ? '#0a84ff' : 'transparent'; b.style.color = on ? '#fff' : '#f5f5f7';
+        });
+        const wpb = p.querySelector('#obpt-wp-btn'); wpb.style.display = (ptView === 'avance' && modo === 'auto') ? 'inline-flex' : 'none';
+    }
     function ptOpen(view) {
         const p = ptPanel();
         const body = p.querySelector('#obpt-body');
@@ -1706,6 +1741,7 @@
         p.querySelector('#obpt-icon').textContent = view === 'perf' ? '\u26A1' : '\uD83D\uDCC8';
         p.querySelector('#obpt-title').textContent = view === 'perf' ? 'Performance' : 'Avance al Plan';
         ptPlace(p);
+        ptSyncPlanCtl();
         if (yaAbierto) {
             body.style.opacity = '0';
             setTimeout(function() { body.innerHTML = ''; body.dataset.view = ''; body.style.opacity = '1'; ptRefresh(); }, 180);
@@ -1811,8 +1847,22 @@
                '<i class="obpt-dot' + (on ? ' on' : '') + '" style="background:' + col + ';"></i>' + (on ? 'Turno auto: activo' : 'Turno auto: inactivo') + '</span>';
     }
 
+    // Indicador del origen del plan: PDF semanal (verde) / manual / sin plan, con botón para cargar el PDF
+    function ptPlanChip(ef) {
+        const a = ef.auto, n = Object.keys(ef.origen).filter(function(k) { return ef.origen[k]; }).length;
+        let txt, col, tip;
+        if (ef.modo === 'auto') {
+            if (a.found && n) { txt = '\uD83D\uDCC5 ' + a.week + ' \u00B7 PDF'; col = '#30d158'; tip = 'Plan tomado del archivo semanal (' + a.file + ') para ' + a.key.replace('_', ' '); }
+            else if (a.found) { txt = '\uD83D\uDCC5 ' + a.week + ' \u00B7 sin datos del turno'; col = '#ff9f0a'; tip = 'El archivo trae la semana, pero no encontr\u00E9 volumen para ' + a.key.replace('_', ' '); }
+            else { txt = 'Auto \u00B7 sin plan \u00B7 carga el PDF'; col = '#ff9f0a'; tip = 'No hay plan semanal para ' + a.key.replace('_', ' ') + '. Usa \uD83D\uDCC4 Cargar plan, arriba en la barra'; }
+        } else {
+            if (n) { txt = '\u270D\uFE0F Plan manual'; col = '#aeaeb2'; tip = 'Plan capturado a mano con el l\u00E1piz \u270E'; }
+            else { txt = 'Manual \u00B7 sin plan \u00B7 capt\u00FAralo con \u270E'; col = '#ff9f0a'; tip = 'No has capturado el plan del turno. Usa el l\u00E1piz \u270E'; }
+        }
+        return '<span class="obpt-chip" title="' + tip.replace(/"/g, '&quot;') + '" style="color:' + col + ';font-weight:600;border:1px solid ' + col + '55;">' + txt + '</span>';
+    }
     async function ptRenderAvance(tk, tkReal) {
-        const plan = ptCargarPlan();
+        const ef = ptPlanEfectivo(), plan = ef.plan;
         const datos = { TLC1: await ptDatosNodo('TLC1', tk), QYY7: await ptDatosNodo('QYY7', tk) };
         const tr = ptTranscurrido(tk), rest = Math.max(0, ptHorasTotales(tk) - tr), brk = tkReal ? ptBreakActual(tk) : null;
         let h = '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">' +
@@ -1820,7 +1870,7 @@
                 '<span class="obpt-chip">\u23F3 Restante ' + ptHoras(rest) + '</span>' +
                 '<span class="obpt-chip"><span style="color:#30d158;">\u25CF</span> \u2265 ' + PT.semaforo.verde + '% <span style="color:#ff9f0a;margin-left:4px;">\u25CF</span> \u2265 ' + PT.semaforo.amarillo + '% <span style="color:#ff453a;margin-left:4px;">\u25CF</span> menor</span>' +
                 (brk ? '<span class="obpt-chip" style="color:#ff9f0a;">\u23F8 ' + brk.nombre + '</span>' : '') +
-                ptAutoChip() +
+                ptAutoChip() + ptPlanChip(ef) +
                 '</div><div class="obpt-grid">';
         let sinPlan = true;
         Object.keys(PT.nodos).forEach(function(nk) {
@@ -1837,12 +1887,12 @@
                 const dcls = (c.delta === undefined || c.delta === null || isNaN(c.delta)) ? 'obpt-dn' : (Math.round(c.delta) > 0 ? 'obpt-dg' : (Math.round(c.delta) < 0 ? 'obpt-dr' : 'obpt-dn'));
                 h += '<tr><td>' + f.label + '</td><td>' + (pf ? ptFmt(pf) : '\u2014') + '</td><td>' + ptFmt(c.esperado) + '</td><td>' + ptFmt(act) + '</td>' +
                      '<td class="' + dcls + '">' + ptFmtD(c.delta) + '</td>' +
-                     '<td><span class="obpt-pill obpt-' + sem + '">' + (c.pct !== undefined && c.pct !== null ? c.pct.toFixed(1) + '%' : 'N/A') + '</span></td></tr>';
+                     '<td><span class="obpt-pill obpt-' + sem + '">' + (c.pct !== undefined && c.pct !== null ? Math.round(c.pct) + '%' : 'N/A') + '</span></td></tr>';
             });
             h += '</tbody></table></div>';
         });
         h += '</div>';
-        if (sinPlan) h += '<div class="obpt-loading" style="padding:10px 0 0;">Captura el plan con el l\u00E1piz \u270E de arriba o en \u2699\uFE0F Configuraci\u00F3n.</div>';
+        if (sinPlan) h += '<div class="obpt-loading" style="padding:10px 0 0;">En Manual capt\u00FAralo con el l\u00E1piz \u270E; en Auto usa \uD83D\uDCC4 Cargar plan.</div>';
         return h;
     }
 
@@ -1877,8 +1927,8 @@
                     const e = data[n.wh][pn], dn = PT_PERF.nombres[pn] || pn;
                     if (!e) { h += '<tr style="opacity:.45;"><td>' + dn + '</td><td>\u2014</td><td>\u2014</td><td>\u2014</td><td>\u2014</td></tr>'; return; }
                     const v = e.variance || 0, c = cls(e.pct), w = Math.max(0, Math.min(100, ((e.pct || 0) / 120) * 100));
-                    h += '<tr><td>' + dn + '</td><td>' + ptFmt(e.actual) + '</td><td>' + ptFmt(e.plan) + '</td><td class="' + (v >= 0 ? 'obpt-tg' : 'obpt-tr') + '">' + (v >= 0 ? '+' : '') + v.toFixed(2) + '</td>' +
-                         '<td><span class="obpt-pill obpt-' + c + '">' + (e.pct || 0).toFixed(1) + '%</span><div class="obpt-bar"><b class="obpt-f' + c + '" style="width:' + w.toFixed(0) + '%;"></b></div></td></tr>';
+                    h += '<tr><td>' + dn + '</td><td>' + ptFmt(e.actual) + '</td><td>' + ptFmt(e.plan) + '</td><td class="' + (Math.round(v) >= 0 ? 'obpt-tg' : 'obpt-tr') + '">' + (Math.round(v) > 0 ? '+' : '') + Math.round(v) + '</td>' +
+                         '<td><span class="obpt-pill obpt-' + c + '">' + Math.round(e.pct || 0) + '%</span><div class="obpt-bar"><b class="obpt-f' + c + '" style="width:' + w.toFixed(0) + '%;"></b></div></td></tr>';
                 });
                 h += '</tbody></table></div>';
             });
@@ -2048,6 +2098,303 @@
         b.style.background = on ? '#0a84ff' : 'rgba(255,255,255,0.07)'; b.style.color = on ? '#fff' : '#f5f5f7';
     }
 
+
+    // ═══════════════════════════════════════════════════════════════
+    //  PLAN SEMANAL (PDF / Excel / CSV)  — adaptado de "TLC1 / QYY7 Command Center" (Justice Menyah)
+    //  Se carga el plan de la semana y el Avance al Plan toma solo el plan del turno y día actuales.
+    // ═══════════════════════════════════════════════════════════════
+    const WP_KEY_INDEX = 'obwp_index', WP_KEY_PREFIX = 'obwp_';
+    // Cada flujo del Avance al Plan -> sección del PDF + filas donde viene el volumen planeado
+    const WP_MAP = {
+        recibo:    { sec: 'TLC1|NVF',     vol: ['Vendor Receipts Override (Units)', 'Assumed Vendor Receipts Capacity (Units)', 'Assumed Capacity (Units)'] },
+        sort:      { sec: 'TLC1|RC Sort', vol: ['Assigned Capacity', 'Assumed Assigned', 'Assumed Capacity (Units)'] },
+        dock_tlc1: { sec: 'TLC1|TSO',     vol: ['Assumed Capacity (Units)', 'Required Capacity', 'Assumed Assigned'] },
+        stow:      { sec: 'QYY7|TSI',     vol: ['Assumed Capacity (Cases)', 'Capacity Override (Cases)'] },
+        pick:      { sec: 'QYY7|Pick',    vol: ['Assumed Capacity (Cases)', 'Required Capacity'] },
+        dock_qyy7: { sec: 'QYY7|TSO',     vol: ['Assumed Capacity (Cases)', 'Required Capacity'] }
+    };
+    const WP_MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11, ene: 0, abr: 3, ago: 7, dic: 11 };
+    const wpClean = function(x) { return String(x || '').replace(/[\u00A0\u200B\u200C\u200D\uFEFF\u202F]/g, ' ').replace(/\s+/g, ' ').trim(); };
+    const wpIso = function(d) { return d.getFullYear() + '-' + ptPad(d.getMonth() + 1) + '-' + ptPad(d.getDate()); };
+    const wpParseISO = function(x) { const q = String(x).split('-').map(Number); return new Date(q[0], q[1] - 1, q[2]); };
+    const wpAddDays = function(d, n) { const r = new Date(d); r.setDate(r.getDate() + n); return r; };
+    const wpSod = function(d) { const r = new Date(d); r.setHours(0, 0, 0, 0); return r; };
+    function wpDate(v) {
+        const x = String(v == null ? '' : v).trim(), now = new Date();
+        const mk = function(d, mo, y) { if (y == null) { y = now.getFullYear(); const df = mo - now.getMonth(); if (df > 6) y--; if (df < -6) y++; } return wpIso(new Date(y, mo, d)); };
+        let m = /^(\d{1,2})[-\/ .]([A-Za-z\u00E9]{3})/i.exec(x);
+        if (m) { const mo = WP_MONTHS[m[2].toLowerCase().replace('\u00E9', 'e')]; if (mo != null) return mk(+m[1], mo); }
+        m = /^([A-Za-z]{3})[-\/ .](\d{1,2})/i.exec(x);
+        if (m) { const mo = WP_MONTHS[m[1].toLowerCase()]; if (mo != null) return mk(+m[2], mo); }
+        m = /^(\d{4})-(\d{2})-(\d{2})/.exec(x); if (m) return x.slice(0, 10);
+        m = /^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/.exec(x); if (m) { let y = +m[3]; if (y < 100) y += 2000; return mk(+m[2], +m[1] - 1, y); }
+        if (/^\d{5}(\.\d+)?$/.test(x)) { const d = new Date(Math.round((+x - 25569) * 864e5)); return wpIso(new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())); }
+        return null;
+    }
+    const wpIsShiftWord = function(x) { return /^(day|night|d[i\u00ED]a|noche)$/i.test(String(x || '').trim()); };
+    const wpShiftType = function(x) { return /^(day|d[i\u00ED]a)$/i.test(String(x || '').trim()) ? 'day' : 'night'; };
+    function wpVal(v) {
+        if (v == null) return null; if (typeof v === 'number') return v;
+        const x = String(v).trim(); if (!x || /^(na|n\/a|-|\u2014|#.*)$/i.test(x)) return null;
+        const m = /^(-?[\d,]*\.?\d+)\s*(%|\/.*)?$/.exec(x.replace(/\s/g, '')); if (!m) return null;
+        const n = parseFloat(m[1].replace(/,/g, '')); return isNaN(n) ? null : n;
+    }
+    const wpSecKey = function(x) { x = wpClean(x); const q = /\(([^)]*)\)/.exec(x); if (q && /^[A-Z0-9 ]{2,6}$/.test(q[1].trim())) return q[1].trim(); return x.replace(/\s*\(.*$/, '').trim(); };
+    const WP_NODE_RX = /^(HEADCOUNT|[A-Z]{3}\d(\s*\[.*\])?|Summary|Total\s+[A-Z]{3}\d|ALPS DATA)$/i;
+    const WP_DIR = { NVF: 'ib', 'Pre-Sort': 'ib', TSI: 'ib', 'RC Sort': 'ob', TSO: 'ob', Pick: 'ob' };
+
+    function wpAmzWeek(d) {
+        const st = function(y) { const j = new Date(y, 0, 1); return wpAddDays(j, -j.getDay()); };
+        d = wpSod(d); let y = d.getFullYear(); if (d >= st(y + 1)) return 1; if (d < st(y)) y--;
+        return Math.floor(Math.round((d - st(y)) / 864e5) / 7) + 1;
+    }
+    const wpNormWeek = function(x) { const m = /WK\s*-?\s*(\d{1,2})/i.exec(String(x || '')); return m ? 'WK-' + ptPad(+m[1]) : ''; };
+
+    function wpBuildPlan(rows, secLabels, cols, week, file) {
+        const firstDate = (cols.find(function(c) { return c.date; }) || {}).date;
+        week = wpNormWeek(week) || wpNormWeek(file) || (firstDate ? 'WK-' + ptPad(wpAmzWeek(wpParseISO(firstDate))) : 'WK');
+        const plan = { week: week, file: file || '', ts: Date.now(),
+            cols: cols.map(function(c) { return { date: c.date, type: c.type, key: (c.type === 'day' ? 'D' : 'N') + '_' + c.date }; }), sections: {} };
+        let node = null, cur = []; const blocks = [];
+        const flush = function() { if (cur.length && node) blocks.push({ node: node, rows: cur }); cur = []; };
+        rows.forEach(function(r) {
+            const lab = wpClean(r.label);
+            if (!r.count && WP_NODE_RX.test(lab)) {
+                flush();
+                if (/^(summary|alps data)$/i.test(lab)) { node = null; return; }
+                const tm = /^Total\s+([A-Z]{3}\d)/i.exec(lab);
+                node = /^HEADCOUNT$/i.test(lab) ? 'HEADCOUNT' : tm ? 'TOTAL_' + tm[1].toUpperCase() : lab.match(/^[A-Z]{3}\d/i)[0].toUpperCase();
+                return;
+            }
+            if (!node || !lab) return;
+            cur.push(r);
+            if (/^Used HC$/i.test(lab) && node !== 'HEADCOUNT' && node.indexOf('TOTAL_') !== 0) flush();
+        });
+        flush();
+        blocks.forEach(function(b, bi) {
+            let name = 'Total';
+            if (b.node !== 'HEADCOUNT' && b.node.indexOf('TOTAL_') !== 0) {
+                const y0 = b.rows[0].y, y1 = b.rows[b.rows.length - 1].y;
+                const inside = secLabels.filter(function(sl) { return sl.y >= y0 - 3 && sl.y <= y1 + 3; });
+                name = inside.length ? wpSecKey(inside[0].text) : 'Section ' + (bi + 1);
+            }
+            const nd = b.node.replace(/^TOTAL_/, '');
+            let key = b.node === 'HEADCOUNT' ? 'HEADCOUNT' : nd + '|' + name;
+            while (plan.sections[key]) key += '+';
+            const sec = plan.sections[key] = { node: nd, name: name, dir: WP_DIR[name] || null, rows: {}, raw: {}, daily: {} };
+            b.rows.forEach(function(r) { const l = wpClean(r.label); if (r.daily) { if (!sec.daily[l]) sec.daily[l] = r.daily; } else if (!sec.rows[l]) { sec.rows[l] = r.vals; sec.raw[l] = r.raw; } });
+        });
+        return plan;
+    }
+
+    // ---- PDF (pdf.js getTextContent items) ----
+    function wpPdfToRows(pages) {
+        const up = [], rot = [];
+        pages.forEach(function(p, pi) { (p.items || []).forEach(function(it) {
+            const str = String(it.str || ''); if (!str.trim() || !it.transform) return;
+            const a = it.transform[0], b = it.transform[1], e = it.transform[4], f = it.transform[5], off = pi * 100000, w = it.width || 0;
+            if (Math.abs(b) > Math.abs(a)) { const top = p.height - f; rot.push({ y: (b > 0 ? top - w / 2 : top + w / 2) + off, t: wpClean(str) }); return; }
+            const parts = str.trim().split(/\s+/), tot = str.trim().length || 1; let cx = e;
+            parts.forEach(function(pt) { const pw = w * pt.length / tot; up.push({ x0: cx, x1: cx + pw, y: p.height - f + off, t: pt }); cx += pw + w / tot; });
+        }); });
+        up.sort(function(a, b) { return a.y - b.y || a.x0 - b.x0; });
+        const lines = [];
+        up.forEach(function(it) { const ln = lines[lines.length - 1]; if (ln && Math.abs(ln.y - it.y) < 2) ln.its.push(it); else lines.push({ y: it.y, its: [it] }); });
+        const hdr = lines.find(function(ln) { return ln.its.filter(function(i) { return wpIsShiftWord(i.t); }).length >= 10; });
+        if (!hdr) throw new Error('No se encontr\u00F3 el encabezado de turnos (Day / Night) en el PDF');
+        const cx = hdr.its.filter(function(i) { return wpIsShiftWord(i.t); }).map(function(i) { return { x: (i.x0 + i.x1) / 2, type: wpShiftType(i.t) }; }).sort(function(a, b) { return a.x - b.x; });
+        const gaps = cx.slice(1).map(function(c, i) { return c.x - cx[i].x; }).sort(function(a, b) { return a - b; }), gap = gaps[Math.floor(gaps.length / 2)] || 20;
+        const colx0 = cx[0].x - gap * 0.62;
+        const near = function(x) { let j = 0, d = 1e9; cx.forEach(function(c, k) { const dd = Math.abs(c.x - x); if (dd < d) { d = dd; j = k; } }); return { j: j, d: d }; };
+        const dates = cx.map(function() { return null; });
+        lines.forEach(function(ln) { if (ln.y > hdr.y) return; ln.its.forEach(function(i) { if (i.x0 < colx0) return; const d = wpDate(i.t); if (d) { const n = near((i.x0 + i.x1) / 2); if (n.d < gap / 2 && !dates[n.j]) dates[n.j] = d; } }); });
+        let week = ''; lines.forEach(function(ln) { ln.its.forEach(function(i) { if (!week && /^WK-?\d+/i.test(i.t)) week = i.t.toUpperCase(); }); });
+        const rows = [];
+        lines.forEach(function(ln) {
+            if (ln.y <= hdr.y + 1) return;
+            const lab = ln.its.filter(function(i) { return (i.x0 + i.x1) / 2 < colx0; }).map(function(i) { return i.t; }).join(' ');
+            const vs = ln.its.filter(function(i) { return (i.x0 + i.x1) / 2 >= colx0; });
+            const vals = cx.map(function() { return null; }), raw = cx.map(function() { return ''; }); let daily = null;
+            const placed = vs.map(function(i) { return Object.assign({ v: wpVal(i.t), t: i.t }, near((i.x0 + i.x1) / 2), { x: (i.x0 + i.x1) / 2 }); });
+            if (placed.length && placed.length <= cx.length / 2 && placed.every(function(pp) { return pp.d > gap * 0.3; })) {
+                daily = new Array(Math.ceil(cx.length / 2)).fill(null);
+                placed.forEach(function(pp) { const k = Math.max(0, Math.min(daily.length - 1, Math.round((pp.x - cx[0].x - gap / 2) / (2 * gap)))); daily[k] = pp.v; });
+            } else placed.forEach(function(pp) { if (pp.d <= gap * 0.6 && !raw[pp.j]) { vals[pp.j] = pp.v; raw[pp.j] = pp.t; } });
+            rows.push({ y: ln.y, label: lab, vals: vals, raw: raw, daily: daily, count: placed.length });
+        });
+        return { rows: rows, secLabels: rot.map(function(r) { return { y: r.y, text: r.t }; }), cols: cx.map(function(c, j) { return { type: c.type, date: dates[j] }; }), week: week };
+    }
+
+    // ---- Excel / CSV (matriz de celdas) ----
+    function wpParseCSV(text) {
+        const rows = []; let row = [], f = '', q = false;
+        for (let i = 0; i < text.length; i++) {
+            const ch = text[i];
+            if (q) { if (ch === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += ch; }
+            else if (ch === '"') q = true;
+            else if (ch === ',') { row.push(f); f = ''; }
+            else if (ch === '\n' || ch === '\r') { if (ch === '\r' && text[i + 1] === '\n') i++; row.push(f); if (row.length > 1 || row[0] !== '') rows.push(row); row = []; f = ''; }
+            else f += ch;
+        }
+        if (f !== '' || row.length) { row.push(f); rows.push(row); }
+        return rows;
+    }
+    function wpAoaToRows(aoa, merges) {
+        const cell = function(r, c) { const v = (aoa[r] || [])[c]; return v == null ? '' : String(v).trim(); };
+        let hr = -1, ci = [];
+        for (let r = 0; r < Math.min(aoa.length, 60); r++) { const idx = []; (aoa[r] || []).forEach(function(v, c) { if (wpIsShiftWord(v)) idx.push(c); }); if (idx.length >= 10) { hr = r; ci = idx; break; } }
+        if (hr < 0) throw new Error('No se encontr\u00F3 el encabezado de turnos (Day / Night)');
+        const cols = ci.map(function(c) { return { type: wpShiftType(cell(hr, c)), date: null }; });
+        for (let r = 0; r < hr; r++) { const ds = ci.map(function(c) { return wpDate(cell(r, c)); }); if (ds.filter(Boolean).length >= 10) { ds.forEach(function(d, j) { cols[j].date = d; }); break; } }
+        let week = ''; for (let r = 0; r <= hr && !week; r++) (aoa[r] || []).forEach(function(v) { if (!week && /^WK-?\d+/i.test(String(v).trim())) week = String(v).trim().toUpperCase(); });
+        const c0 = ci[0], mg = {};
+        (merges || []).forEach(function(m) { mg[m.s.r + ':' + m.s.c] = m; });
+        const lastText = function(r) { for (let c = c0 - 1; c >= 0; c--) if (cell(r, c)) return c; return -1; };
+        const lc = {}; for (let r = hr + 1; r < aoa.length; r++) { if (ci.some(function(c) { return cell(r, c); })) { const c = lastText(r); if (c >= 0) lc[c] = (lc[c] || 0) + 1; } }
+        const labelCol = +Object.keys(lc).sort(function(a, b) { return lc[b] - lc[a]; })[0];
+        const rows = [], secLabels = [];
+        for (let r = hr + 1; r < aoa.length; r++) {
+            const vals = ci.map(function() { return null; }), raw = ci.map(function() { return ''; }); let count = 0, daily = null;
+            ci.forEach(function(c, j) { const sv = cell(r, c); if (sv) { vals[j] = wpVal(sv); raw[j] = sv; count++; } });
+            const isDaily = ci.some(function(c, j) { return j % 2 === 0 && mg[r + ':' + c] && mg[r + ':' + c].e.c >= ci[j + 1]; });
+            if (isDaily) { daily = []; for (let j = 0; j < ci.length; j += 2) daily.push(vals[j]); count = daily.filter(function(v) { return v != null; }).length; }
+            let label = cell(r, labelCol);
+            if (!label && !count) { for (let c = 0; c < c0; c++) if (cell(r, c)) { label = cell(r, c); break; } }
+            for (let c = 0; c < labelCol; c++) { const sv = cell(r, c); if (!sv || WP_NODE_RX.test(sv) || sv === label) continue; const m = mg[r + ':' + c]; secLabels.push({ y: m ? (m.s.r + m.e.r) / 2 : r, text: sv }); }
+            rows.push({ y: r, label: label, vals: vals, raw: raw, daily: daily, count: count });
+        }
+        return { rows: rows, secLabels: secLabels, cols: cols, week: week };
+    }
+
+    function wpLibPDF() { return (typeof pdfjsLib !== 'undefined' && pdfjsLib) || window.pdfjsLib || globalThis.pdfjsLib || null; }
+    function wpLibXLSX() { return (typeof XLSX !== 'undefined' && XLSX) || window.XLSX || globalThis.XLSX || null; }
+    async function wpReadFile(file) {
+        const name = file.name || 'plan', ext = (name.split('.').pop() || '').toLowerCase(), buf = await file.arrayBuffer();
+        let parsed;
+        if (ext === 'pdf') {
+            const PL = wpLibPDF(); if (!PL) throw new Error('No se pudo cargar pdf.js (revisa que Tampermonkey permita cdnjs.cloudflare.com)');
+            if (PL.GlobalWorkerOptions && !PL.GlobalWorkerOptions.workerSrc) PL.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+            const doc = await PL.getDocument({ data: new Uint8Array(buf), isEvalSupported: false }).promise, pages = [];
+            for (let i = 1; i <= doc.numPages; i++) { const pg = await doc.getPage(i); const tc = await pg.getTextContent(); pages.push({ height: pg.view[3], items: tc.items }); }
+            parsed = wpPdfToRows(pages);
+        } else if (ext === 'csv' || ext === 'txt') {
+            parsed = wpAoaToRows(wpParseCSV(new TextDecoder().decode(buf)), []);
+        } else if (ext === 'xlsx' || ext === 'xls' || ext === 'xlsm') {
+            const X = wpLibXLSX(); if (!X) throw new Error('No se pudo cargar la librer\u00EDa de Excel');
+            const wb = X.read(new Uint8Array(buf), { type: 'array' }); let err = null;
+            for (const sn of wb.SheetNames) { const ws = wb.Sheets[sn]; try { parsed = wpAoaToRows(X.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' }), ws['!merges'] || []); break; } catch (e) { err = e; } }
+            if (!parsed) throw err || new Error('No se encontr\u00F3 el encabezado de turnos');
+        } else throw new Error('Formato no soportado (usa PDF, Excel o CSV)');
+        return wpBuildPlan(parsed.rows, parsed.secLabels, parsed.cols, parsed.week, name);
+    }
+
+    // ---- almacenamiento ----
+    function wpIndex() { return ptLoad(WP_KEY_INDEX, []); }
+    function wpLoad(id) { return ptLoad(WP_KEY_PREFIX + id, null); }
+    function wpSave(plan) {
+        const c = plan.cols.filter(function(x) { return x.date; });
+        plan.id = (plan.week || 'WK') + '_' + (c.length ? c[0].date.slice(0, 4) : new Date().getFullYear());
+        ptSave(WP_KEY_PREFIX + plan.id, plan);
+        const idx = wpIndex().filter(function(x) { return x.id !== plan.id; });
+        idx.unshift({ id: plan.id, week: plan.week, from: c.length ? c[0].key : '', to: c.length ? c[c.length - 1].key : '', file: plan.file, ts: plan.ts });
+        idx.sort(function(a, b) { return String(b.from).slice(2).localeCompare(String(a.from).slice(2)); });
+        ptSave(WP_KEY_INDEX, idx.slice(0, 12));
+        return plan;
+    }
+    function wpDelete(id) { try { localStorage.removeItem(WP_KEY_PREFIX + id); } catch (e) {} ptSave(WP_KEY_INDEX, wpIndex().filter(function(x) { return x.id !== id; })); }
+
+    // ---- turno y d\u00EDa actuales (el turno Night se identifica por la fecha en que EMPIEZA) ----
+    function wpCurrentKey(tk) {
+        const man = ptTurnoManual();
+        if (man.activo) return (man.tipo === 'day' ? 'D' : 'N') + '_' + wpIso(wpSod(man.inicio));
+        const a = ptAhora(), min = a.getHours() * 60 + a.getMinutes();
+        if (min >= 19 * 60) return 'N_' + wpIso(wpSod(a));
+        if (min <= 5 * 60 + 29) return 'N_' + wpIso(wpAddDays(wpSod(a), -1));
+        if (min >= 7 * 60) return 'D_' + wpIso(wpSod(a));
+        return 'N_' + wpIso(wpAddDays(wpSod(a), -1));        // 05:30\u201307:00 (fuera de turno): corte del Night que acaba de terminar
+    }
+    function wpFor(key) {
+        for (const e of wpIndex()) { const p = wpLoad(e.id); if (!p) continue; const j = p.cols.findIndex(function(c) { return c.key === key; }); if (j >= 0) return { plan: p, j: j }; }
+        return null;
+    }
+    function wpRow(sec, names) {
+        if (!sec) return null; const keys = Object.keys(sec.rows), sq = function(x) { return String(x).toLowerCase().replace(/[^a-z0-9%]/g, ''); };
+        for (const n of names) { const k = keys.find(function(x) { return sq(x) === sq(n); }); if (k && sec.rows[k].some(function(v) { return v != null; })) return sec.rows[k]; }
+        return null;
+    }
+    // Plan autom\u00E1tico por flujo para el turno/d\u00EDa actual: { recibo: 178038, ... } (+ info de origen)
+    function wpPlanActual() {
+        const key = wpCurrentKey(), wp = wpFor(key);
+        if (!wp) return { key: key, found: false, vals: {} };
+        const vals = {};
+        Object.keys(WP_MAP).forEach(function(fid) {
+            const m = WP_MAP[fid], r = wpRow(wp.plan.sections[m.sec], m.vol);
+            const v = r ? r[wp.j] : null;
+            if (v != null && v > 0) vals[fid] = Math.round(v);
+        });
+        return { key: key, found: true, week: wp.plan.week, file: wp.plan.file, vals: vals, total: Object.keys(WP_MAP).length };
+    }
+    // Plan efectivo: lo capturado a mano manda; si no hay, usa el del PDF
+    const PT_KEY_MODE = 'obpt_planmode';
+    function ptPlanMode() { try { const v = JSON.parse(localStorage.getItem(PT_KEY_MODE) || 'null'); return v === 'auto' ? 'auto' : 'manual'; } catch (e) { return 'manual'; } }
+    function ptSetPlanMode(m) { try { localStorage.setItem(PT_KEY_MODE, JSON.stringify(m === 'auto' ? 'auto' : 'manual')); } catch (e) {} }
+
+    // El plan viene de UNA sola fuente según el selector: Manual (lo capturado en ✎) o Auto (PDF semanal). No se mezclan.
+    function ptPlanEfectivo() {
+        const modo = ptPlanMode(), manual = ptCargarPlan(), auto = wpPlanActual(), out = {}, origen = {};
+        Object.keys(PT.nodos).forEach(function(nk) {
+            out[nk] = {};
+            PT.nodos[nk].flujos.forEach(function(f) {
+                let v = null;
+                if (modo === 'auto') { v = auto.vals[f.id] || null; origen[f.id] = v ? 'pdf' : null; }
+                else { v = (manual[nk] && manual[nk][f.id]) ? manual[nk][f.id] : null; origen[f.id] = v ? 'manual' : null; }
+                out[nk][f.id] = v;
+                if (manual[nk] && manual[nk][f.id + '_uph']) out[nk][f.id + '_uph'] = manual[nk][f.id + '_uph'];   // UPH de respaldo (no es plan)
+            });
+        });
+        return { plan: out, origen: origen, auto: auto, modo: modo };
+    }
+    function wpMsg(texto, color) {
+        const panel = document.getElementById('ob-pt-panel'); if (!panel) return;
+        let m = panel.querySelector('#obpt-wp-msg');
+        if (!m) { m = document.createElement('div'); m.id = 'obpt-wp-msg'; m.style.cssText = 'margin:0 12px 8px;padding:7px 12px;border-radius:10px;font-size:11.5px;font-weight:600;line-height:1.35;transition:opacity .25s ease;'; const body = panel.querySelector('#obpt-body'); body.parentNode.insertBefore(m, body); }
+        m.style.background = color === 'err' ? 'rgba(255,69,58,0.14)' : color === 'warn' ? 'rgba(255,159,10,0.14)' : 'rgba(48,209,88,0.14)';
+        m.style.color = color === 'err' ? '#ff453a' : color === 'warn' ? '#ff9f0a' : '#30d158';
+        m.textContent = texto; m.style.opacity = '1'; clearTimeout(m._h);
+        m._h = setTimeout(function() { m.style.opacity = '0'; setTimeout(function() { if (m.parentNode && m.style.opacity === '0') m.remove(); }, 260); }, color === 'err' ? 9000 : 5500);
+    }
+    async function wpHandleFile(file) {
+        if (!file) return;
+        wpMsg('Leyendo ' + file.name + '\u2026', 'warn');
+        const r = await wpUpload(file);
+        if (!r.ok) { wpMsg('No se pudo leer el plan: ' + r.error, 'err'); return; }
+        const act = wpPlanActual(), n = Object.keys(act.vals).length;
+        if (act.found && n) wpMsg('Plan ' + r.plan.week + ' cargado \u00B7 ' + n + ' de ' + act.total + ' flujos para ' + act.key.replace('_', ' '), 'ok');
+        else if (act.found) wpMsg('Plan ' + r.plan.week + ' cargado, pero no encontr\u00E9 vol\u00FAmenes para ' + act.key.replace('_', ' ') + '. Revisa el formato del archivo.', 'warn');
+        else wpMsg('Plan ' + r.plan.week + ' cargado, pero no incluye ' + act.key.replace('_', ' ') + ' (' + (r.plan.cols[0] ? r.plan.cols[0].date : '?') + ' \u2192 ' + (r.plan.cols[r.plan.cols.length - 1] ? r.plan.cols[r.plan.cols.length - 1].date : '?') + ')', 'warn');
+        if (ptView === 'avance' && !ptEditing) ptRefresh();
+    }
+    function wpPickFile() {
+        let inp = document.getElementById('obpt-wp-file');
+        if (!inp) { inp = document.createElement('input'); inp.type = 'file'; inp.id = 'obpt-wp-file'; inp.accept = '.pdf,.xlsx,.xls,.xlsm,.csv'; inp.style.display = 'none'; inp.addEventListener('change', function() { const f = inp.files && inp.files[0]; inp.value = ''; wpHandleFile(f); }); document.body.appendChild(inp); }
+        inp.click();
+    }
+    // Delegado: bot\u00F3n "Cargar plan" (se redibuja con cada actualizaci\u00F3n) + arrastrar y soltar sobre el panel
+    document.addEventListener('click', function(e) { const b = e.target && e.target.closest ? e.target.closest('#obpt-wp-btn') : null; if (b) { e.preventDefault(); wpPickFile(); } });
+    document.addEventListener('dragover', function(e) { const p = document.getElementById('ob-pt-panel'); if (p && p.contains(e.target) && ptView === 'avance' && ptPlanMode() === 'auto') { e.preventDefault(); p.style.boxShadow = '0 24px 60px rgba(0,0,0,0.55), 0 0 0 2px #0a84ff'; } });
+    document.addEventListener('dragleave', function(e) { const p = document.getElementById('ob-pt-panel'); if (p && !p.contains(e.relatedTarget)) p.style.boxShadow = '0 24px 60px rgba(0,0,0,0.55)'; });
+    document.addEventListener('drop', function(e) {
+        const p = document.getElementById('ob-pt-panel'); if (!p || !p.contains(e.target) || ptView !== 'avance') return;
+        e.preventDefault();
+        if (ptPlanMode() !== 'auto') { wpMsg('Cambia el selector a Auto para cargar un plan desde archivo', 'warn'); return; } p.style.boxShadow = '0 24px 60px rgba(0,0,0,0.55)';
+        const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]; if (f) wpHandleFile(f);
+    });
+    async function wpUpload(file) {
+        if (!file) return { ok: false };
+        try { const plan = wpSave(await wpReadFile(file)); return { ok: true, plan: plan }; }
+        catch (e) { console.warn('[OB FCLM] Plan semanal:', e); return { ok: false, error: (e && e.message) ? e.message : String(e) }; }
+    }
+
     // ---------- integración con ⚙️ Configuración del OB ----------
     // Devuelve un objeto con las tarjetas de configuración agrupadas: { plan, turno, refresh, breaks }
     function ptSettingsParts() {
@@ -2068,6 +2415,9 @@
             });
             out.plan += card('\uD83D\uDCC8', 'Plan del turno \u00B7 ' + nk, nk === 'TLC1' ? '#0073bb' : '#7b2d8b', c);
         });
+        // Modo Auto: el plan sale del PDF, as\u00ED que no se muestran los campos manuales; se muestran las semanas guardadas
+        if (ptPlanMode() === 'auto') out.plan = wpSavedHTML();
+        else out.plan = '<div class="obcfg-card" style="grid-column:1/-1;"><div class="obcfg-row"><span class="obcfg-lb obcfg-un">\u270D\uFE0F Modo Manual: captura aqu\u00ED el plan del turno. Para usar el PDF semanal cambia el selector a \uD83D\uDCC4 Auto.</span></div></div>' + out.plan;
 
         let t = fila('Detecci\u00F3n autom\u00E1tica', '<input type="checkbox" id="obpt-auto" ' + (!cfg.turnoManual ? 'checked' : '') + ' style="width:16px;height:16px;accent-color:#0a84ff;cursor:pointer;">');
         t += '<div id="obpt-manual" style="' + (cfg.turnoManual ? '' : 'display:none;') + '">';
@@ -2096,6 +2446,19 @@
         return out;
     }
 
+    // Tarjeta con las semanas guardadas (editor ✎): ver, qué turno actual cubre y borrar
+    function wpSavedHTML() {
+        const idx = wpIndex(), act = wpPlanActual();
+        let h = '<div class="obcfg-card" style="grid-column:1/-1;"><div class="obcfg-ct" style="--cc:#30d158;"><span class="obcfg-ci">\uD83D\uDCC5</span>Plan semanal guardado</div>';
+        if (!idx.length) h += '<div class="obcfg-row"><span class="obcfg-lb" style="color:#8e8e93;">Sin archivos. Usa \uD83D\uDCC4 Cargar plan para subir el PDF, Excel o CSV.</span></div>';
+        idx.forEach(function(x) {
+            h += '<div class="obcfg-row"><span class="obcfg-lb">\uD83D\uDCC5 ' + x.week + ' <span class="obcfg-un">' + String(x.from).slice(2) + ' \u2192 ' + String(x.to).slice(2) + ' \u00B7 ' + (x.file || '') + '</span></span>' +
+                 '<button type="button" data-wp-del="' + x.id + '" style="padding:3px 10px;border:none;border-radius:980px;background:rgba(255,69,58,0.15);color:#ff453a;font-size:10.5px;font-weight:600;cursor:pointer;font-family:inherit;">Borrar</button></div>';
+        });
+        h += '<div class="obcfg-row"><span class="obcfg-lb obcfg-un">Turno actual: ' + act.key.replace('_', ' ') + ' \u00B7 ' + (act.found ? Object.keys(act.vals).length + ' de ' + act.total + ' flujos encontrados' : 'no est\u00E1 en ning\u00FAn plan guardado') + '</span></div></div>';
+        return h;
+    }
+
     // Compatibilidad: HTML plano de todo el tracker (lo usa el editor ✎ del panel)
     function ptSettingsHTML() {
         const q = ptSettingsParts();
@@ -2108,13 +2471,16 @@
     }
     function ptSaveSettings(ov) {
         if (!ov.querySelector('#obpt-auto')) return;
-        const plan = {};
-        ov.querySelectorAll('input[data-pt-plan]').forEach(function(i) {
-            const kk = i.dataset.ptPlan.split(':'), v = parseInt(i.value, 10);
-            plan[kk[0]] = plan[kk[0]] || {};
-            plan[kk[0]][kk[1]] = (isNaN(v) || v <= 0) ? null : v;
-        });
-        ptSave(PT_KEY_PLAN, plan);
+        const campos = ov.querySelectorAll('input[data-pt-plan]');
+        if (campos.length) {   // en modo Auto no existen estos campos: no se toca el plan manual guardado
+            const plan = {};
+            campos.forEach(function(i) {
+                const kk = i.dataset.ptPlan.split(':'), v = parseInt(i.value, 10);
+                plan[kk[0]] = plan[kk[0]] || {};
+                plan[kk[0]][kk[1]] = (isNaN(v) || v <= 0) ? null : v;
+            });
+            ptSave(PT_KEY_PLAN, plan);
+        }
         const t = function(id) { const v = (ov.querySelector('#' + id) || {}).value || '00:00'; const p = v.split(':').map(Number); return { h: p[0] || 0, m: p[1] || 0 }; };
         const br = {};
         ['night', 'day'].forEach(function(k) {
