@@ -2,8 +2,8 @@
 // ==UserScript==
 // @name         OB FCLM Report
 // @namespace    http://tampermonkey.net/
-// @version      4.9
-// @description  v4.9: Selector Manual/Auto (excluyentes) para el plan de Avance al Plan y botón Cargar plan en la barra del panel
+// @version      5.0
+// @description  v5.0: OB Stages con 5 destinos nuevos (GDL2, MTY2, VXC3, VXK4, VXK8), ordenados por región
 // @author       Jorge Gomez (Jrgmz)
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=QYY7*
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=TLC1*
@@ -22,7 +22,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '4.9';
+    const SCRIPT_VERSION = '5.0';
 
     const CURRENT_WH = new URLSearchParams(window.location.search).get('warehouseId') || '';
 
@@ -1942,10 +1942,11 @@
     //  OB STAGES  (integrado desde "OB Stages Finder" + token CSRF de "OB Dock Loads")
     //  El token se obtiene del HTML de tantei con un fetch normal: ya no hace falta abrir una búsqueda.
     // ═══════════════════════════════════════════════════════════════
-    const STG_DESTS = ['BJX1','GDL1','HMO3','MEX2','MEX6','MID1','MTY1','MTY3','MEX3','TIJ1','VXK6','VXK7'];
+    // Orden: por región (BJX, GDL, HMO, MEX, MID, MTY, TIJ, VXC, VXK) y luego por número
+    const STG_DESTS = ['BJX1','GDL1','GDL2','HMO3','MEX2','MEX3','MEX6','MID1','MTY1','MTY2','MTY3','TIJ1','VXC3','VXK4','VXK6','VXK7','VXK8'];
     const STG_DESTS_BY_NODE = {
-        TLC1: ['BJX1','GDL1','HMO3','MEX2','MEX6','MID1','MTY1','MTY3','MEX3','TIJ1'],
-        QYY7: ['BJX1','GDL1','HMO3','MEX2','MEX6','MID1','MTY1','MTY3','MEX3','TIJ1','VXK6','VXK7']
+        TLC1: ['BJX1','GDL1','GDL2','HMO3','MEX2','MEX3','MEX6','MID1','MTY1','MTY2','MTY3','TIJ1'],
+        QYY7: ['BJX1','GDL1','HMO3','MEX2','MEX3','MEX6','MID1','MTY1','MTY3','TIJ1','VXC3','VXK4','VXK6','VXK7','VXK8']
     };
     const STG_TANTEI = 'https://trans-logistics.amazon.com/sortcenter/tantei';
     const STG_GRAPHQL = 'https://trans-logistics.amazon.com/sortcenter/tantei/graphql';
