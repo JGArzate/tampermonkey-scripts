@@ -2,8 +2,8 @@
 // ==UserScript==
 // @name         OB FCLM Report
 // @namespace    http://tampermonkey.net/
-// @version      5.2
-// @description  v5.2: Copiar OB Stages oculta siempre los destinos sin pallets (0, vacío o no aplica) y lee los conteos como números
+// @version      5.3
+// @description  v5.3: Copiar OB Stages alineado en columnas (cifras en código en línea con ancho fijo) sin bloque de código
 // @author       Jorge Gomez (Jrgmz)
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=QYY7*
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=TLC1*
@@ -22,7 +22,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '5.2';
+    const SCRIPT_VERSION = '5.3';
 
     const CURRENT_WH = new URLSearchParams(window.location.search).get('warehouseId') || '';
 
@@ -2014,22 +2014,29 @@
         if (!t) { t = document.createElement('div'); t.id = 'obstg-toast'; t.style.cssText = 'position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:rgba(28,28,30,0.96);color:#f5f5f7;padding:9px 18px;border-radius:980px;font:600 12px -apple-system,Segoe UI,sans-serif;z-index:2147483000;border:1px solid rgba(255,255,255,0.12);transition:opacity .25s ease;opacity:0;pointer-events:none;'; document.body.appendChild(t); }
         t.textContent = msg; t.style.opacity = '1'; clearTimeout(t._h); t._h = setTimeout(function() { t.style.opacity = '0'; }, 2200);
     }
-    // Copia como TEXTO PLANO para Slack (sin bloque de código): una línea por destino, con negritas y separadores.
-    // Solo se incluyen los destinos que tienen algo en TLC1 o QYY7; los que están en 0 en ambos no aparecen.
-    // Slack usa letra proporcional en texto normal, así que no se alinean columnas con espacios: se ordena por línea.
+    // Copia para Slack, ordenada y alineada SIN bloque de código:
+    //  - Las cifras van en "código en línea" (`..`), que Slack muestra en letra monoespaciada: quedan en columnas rectas.
+    //  - Cada cifra se rellena a 2 dígitos con un espacio de ancho fijo (U+2007), así 7 y 83 ocupan lo mismo.
+    //  - El destino va al final de la línea, donde una diferencia de ancho de letra no descuadra nada.
+    // Solo se incluyen los destinos con pallets (en 0 / vacíos / no aplica no aparecen).
     function stgCopy() {
         if (!stgData) { stgToast('No hay datos'); return; }
-        const fv = function(v) { return (v === null || v === undefined) ? '\u2013' : String(v); };
+        const FS = '\u2007';
         const nn = function(v) { const x = Number(v); return (v === null || v === undefined || isNaN(x)) ? 0 : x; };   // null / texto / NaN cuentan como 0
         const visibles = STG_DESTS.filter(function(d) { return nn(stgData[d].TLC1) + nn(stgData[d].QYY7) > 0; });
         let a = 0, b = 0;
         visibles.forEach(function(d) { a += nn(stgData[d].TLC1); b += nn(stgData[d].QYY7); });
+        let w = 2;
+        visibles.forEach(function(d) { [stgData[d].TLC1, stgData[d].QYY7].forEach(function(v) { if (v !== null && v !== undefined) w = Math.max(w, String(v).length); }); });
+        w = Math.max(w, String(a).length, String(b).length, String(a + b).length);
+        const pad = function(v) { const t = (v === null || v === undefined) ? '\u2013' : String(v); let r = t; while (r.length < w) r = FS + r; return r; };
         const hora = new Date().toLocaleString('es-MX', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
         const L = ['\u2708\uFE0F *OB STAGES* \u00B7 ' + hora, '',
-                   '\uD83C\uDFED *TLC1:* ' + a + '   |   \uD83C\uDFED *QYY7:* ' + b + '   |   \uD83D\uDCE6 *TOTAL:* ' + (a + b), ''];
+                   '\uD83C\uDFED TLC1 `' + pad(a) + '`   \u00B7   \uD83C\uDFED QYY7 `' + pad(b) + '`   \u00B7   \uD83D\uDCE6 TOTAL `' + pad(a + b) + '`', '',
+                   '`TLC1`   `QYY7`    \uD83D\uDCCD *Destino*'];
         if (!visibles.length) L.push('\u2705 Sin pallets en ning\u00FAn destino');
         visibles.forEach(function(d) {
-            L.push('\u25AA\uFE0F *' + d + '*   \u00B7   TLC1 *' + fv(stgData[d].TLC1) + '*   |   QYY7 *' + fv(stgData[d].QYY7) + '*');
+            L.push('`' + pad(stgData[d].TLC1) + '`  \u00B7  `' + pad(stgData[d].QYY7) + '`    \u203A    *' + d + '*');
         });
         const tx = L.join('\n');
         if (navigator.clipboard) navigator.clipboard.writeText(tx).then(function() { stgToast('Copiado para Slack \u00B7 ' + visibles.length + ' de ' + STG_DESTS.length + ' destinos'); }, function() { stgToast('No se pudo copiar'); });
