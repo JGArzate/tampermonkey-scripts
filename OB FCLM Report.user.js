@@ -2,8 +2,8 @@
 // ==UserScript==
 // @name         OB FCLM Report
 // @namespace    http://tampermonkey.net/
-// @version      5.6
-// @description  v5.6: Copiar OB Stages con números enteros limpios (sin puntos ni guiones; lo que no aplica va en 0) y destino en la primera columna
+// @version      5.7
+// @description  v5.7: Copiar OB Stages con etiquetas completas en todas las filas (sin espacios dentro; cifras cortas con cero a la izquierda)
 // @author       Jorge Gomez (Jrgmz)
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=QYY7*
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=TLC1*
@@ -22,7 +22,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '5.6';
+    const SCRIPT_VERSION = '5.7';
 
     const CURRENT_WH = new URLSearchParams(window.location.search).get('warehouseId') || '';
 
@@ -2014,22 +2014,20 @@
         if (!t) { t = document.createElement('div'); t.id = 'obstg-toast'; t.style.cssText = 'position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:rgba(28,28,30,0.96);color:#f5f5f7;padding:9px 18px;border-radius:980px;font:600 12px -apple-system,Segoe UI,sans-serif;z-index:2147483000;border:1px solid rgba(255,255,255,0.12);transition:opacity .25s ease;opacity:0;pointer-events:none;'; document.body.appendChild(t); }
         t.textContent = msg; t.style.opacity = '1'; clearTimeout(t._h); t._h = setTimeout(function() { t.style.opacity = '0'; }, 2200);
     }
-    // Copia para Slack: destino en la 1ª columna y cifras ENTERAS en etiquetas (código en línea) del mismo ancho.
-    //  - Sin puntos, guiones ni comas: lo que no aplica o está vacío se muestra como 0.
-    //  - El relleno para igualar el ancho es un espacio de ancho de dígito (U+2007) DENTRO de la etiqueta; no se ve y
-    //    Slack no lo recorta como a un espacio normal. Si Slack no lo respetara, la etiqueta queda con su cifra pegada.
+    // Copia para Slack: destino en la 1ª columna y cifras ENTERAS en etiquetas (código en línea) del mismo largo.
+    //  - NINGUNA etiqueta lleva espacios ni símbolos por dentro: Slack recorta los espacios y rompe la etiqueta.
+    //  - Para que todas midan lo mismo, las cifras cortas llevan ceros a la izquierda (9 -> 09). Lo que no aplica o está vacío es 0.
     //  - Solo se incluyen los destinos con pallets (en 0 / vacíos / no aplica no aparecen). Sin título ni hora.
     function stgCopy() {
         if (!stgData) { stgToast('No hay datos'); return; }
-        const FS = '\u2007';
         const nn = function(v) { const x = Number(v); return (v === null || v === undefined || isNaN(x)) ? 0 : Math.round(x); };   // null / texto / NaN cuentan como 0
         const visibles = STG_DESTS.filter(function(d) { return nn(stgData[d].TLC1) + nn(stgData[d].QYY7) > 0; });
         let a = 0, b = 0;
         visibles.forEach(function(d) { a += nn(stgData[d].TLC1); b += nn(stgData[d].QYY7); });
-        let w = 1;
+        let w = 2;
         visibles.forEach(function(d) { w = Math.max(w, String(nn(stgData[d].TLC1)).length, String(nn(stgData[d].QYY7)).length); });
-        const wt = Math.max(1, String(a).length, String(b).length, String(a + b).length);
-        const etq = function(v, ancho) { let t = String(nn(v)); const ww = ancho || w; while (t.length < ww) t = FS + t; return '`' + t + '`'; };
+        const wt = Math.max(2, String(a).length, String(b).length, String(a + b).length);
+        const etq = function(v, ancho) { let t = String(nn(v)); const ww = ancho || w; while (t.length < ww) t = '0' + t; return '`' + t + '`'; };
         const L = ['\uD83C\uDFED TLC1 ' + etq(a, wt) + '   \u00B7   \uD83C\uDFED QYY7 ' + etq(b, wt) + '   \u00B7   \uD83D\uDCE6 TOTAL ' + etq(a + b, wt), '',
                    '*Destino*     TLC1      QYY7'];
         if (!visibles.length) L.push('\u2705 Sin pallets en ning\u00FAn destino');
