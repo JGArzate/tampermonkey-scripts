@@ -2,8 +2,8 @@
 // ==UserScript==
 // @name         OB FCLM Report
 // @namespace    http://tampermonkey.net/
-// @version      5.0
-// @description  v5.0: OB Stages con 5 destinos nuevos (GDL2, MTY2, VXC3, VXK4, VXK8), ordenados por región
+// @version      5.2
+// @description  v5.2: Copiar OB Stages oculta siempre los destinos sin pallets (0, vacío o no aplica) y lee los conteos como números
 // @author       Jorge Gomez (Jrgmz)
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=QYY7*
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=TLC1*
@@ -22,7 +22,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '5.0';
+    const SCRIPT_VERSION = '5.2';
 
     const CURRENT_WH = new URLSearchParams(window.location.search).get('warehouseId') || '';
 
@@ -1986,7 +1986,7 @@
             const j = JSON.parse(r.text), out = {};
             if (!j.data || !j.data.searchEntities) throw new Error('Respuesta vac\u00EDa de ' + node);
             j.data.searchEntities.forEach(function(e) {
-                if (e.searchTerm && e.summary && e.summary.childrenCountDetails) out[e.searchTerm.searchId.replace('STG-', '')] = e.summary.childrenCountDetails.childrenCount || 0;
+                if (e.searchTerm && e.summary && e.summary.childrenCountDetails) { const nv = Number(e.summary.childrenCountDetails.childrenCount); out[e.searchTerm.searchId.replace('STG-', '')] = isNaN(nv) ? 0 : nv; }
             });
             return out;
         }
@@ -2015,21 +2015,24 @@
         t.textContent = msg; t.style.opacity = '1'; clearTimeout(t._h); t._h = setTimeout(function() { t.style.opacity = '0'; }, 2200);
     }
     // Copia como TEXTO PLANO para Slack (sin bloque de código): una línea por destino, con negritas y separadores.
+    // Solo se incluyen los destinos que tienen algo en TLC1 o QYY7; los que están en 0 en ambos no aparecen.
     // Slack usa letra proporcional en texto normal, así que no se alinean columnas con espacios: se ordena por línea.
     function stgCopy() {
         if (!stgData) { stgToast('No hay datos'); return; }
         const fv = function(v) { return (v === null || v === undefined) ? '\u2013' : String(v); };
+        const nn = function(v) { const x = Number(v); return (v === null || v === undefined || isNaN(x)) ? 0 : x; };   // null / texto / NaN cuentan como 0
+        const visibles = STG_DESTS.filter(function(d) { return nn(stgData[d].TLC1) + nn(stgData[d].QYY7) > 0; });
         let a = 0, b = 0;
-        STG_DESTS.forEach(function(d) { a += stgData[d].TLC1 || 0; b += stgData[d].QYY7 || 0; });
+        visibles.forEach(function(d) { a += nn(stgData[d].TLC1); b += nn(stgData[d].QYY7); });
         const hora = new Date().toLocaleString('es-MX', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
-        const L = ['\u2708\uFE0F *OB STAGES* \u00B7 ' + hora, ''];
-        STG_DESTS.forEach(function(d) {
+        const L = ['\u2708\uFE0F *OB STAGES* \u00B7 ' + hora, '',
+                   '\uD83C\uDFED *TLC1:* ' + a + '   |   \uD83C\uDFED *QYY7:* ' + b + '   |   \uD83D\uDCE6 *TOTAL:* ' + (a + b), ''];
+        if (!visibles.length) L.push('\u2705 Sin pallets en ning\u00FAn destino');
+        visibles.forEach(function(d) {
             L.push('\u25AA\uFE0F *' + d + '*   \u00B7   TLC1 *' + fv(stgData[d].TLC1) + '*   |   QYY7 *' + fv(stgData[d].QYY7) + '*');
         });
-        L.push('');
-        L.push('\uD83D\uDCE6 *TOTAL*   \u00B7   TLC1 *' + a + '*   |   QYY7 *' + b + '*   \u2192   *' + (a + b) + '*');
         const tx = L.join('\n');
-        if (navigator.clipboard) navigator.clipboard.writeText(tx).then(function() { stgToast('Copiado para Slack'); }, function() { stgToast('No se pudo copiar'); });
+        if (navigator.clipboard) navigator.clipboard.writeText(tx).then(function() { stgToast('Copiado para Slack \u00B7 ' + visibles.length + ' de ' + STG_DESTS.length + ' destinos'); }, function() { stgToast('No se pudo copiar'); });
         else stgToast('No se pudo copiar');
     }
     function stgRender() {
