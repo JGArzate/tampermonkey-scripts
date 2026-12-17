@@ -2,8 +2,8 @@
 // ==UserScript==
 // @name         OB FCLM Report
 // @namespace    http://tampermonkey.net/
-// @version      5.7
-// @description  v5.7: Copiar OB Stages con etiquetas completas en todas las filas (sin espacios dentro; cifras cortas con cero a la izquierda)
+// @version      5.8
+// @description  v5.8: Plan semanal detecta las secciones de TLC1 aunque el PDF no traiga la fila TLC1; Pick y Dock QYY7 toman Assigned Override (Cases)
 // @author       Jorge Gomez (Jrgmz)
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=QYY7*
 // @match        https://fclm-portal.amazon.com/reports/processPathRollup*warehouseId=TLC1*
@@ -22,7 +22,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '5.7';
+    const SCRIPT_VERSION = '5.8';
 
     const CURRENT_WH = new URLSearchParams(window.location.search).get('warehouseId') || '';
 
@@ -2117,8 +2117,8 @@
         sort:      { sec: 'TLC1|RC Sort', vol: ['Assigned Capacity', 'Assumed Assigned', 'Assumed Capacity (Units)'] },
         dock_tlc1: { sec: 'TLC1|TSO',     vol: ['Assumed Capacity (Units)', 'Required Capacity', 'Assumed Assigned'] },
         stow:      { sec: 'QYY7|TSI',     vol: ['Assumed Capacity (Cases)', 'Capacity Override (Cases)'] },
-        pick:      { sec: 'QYY7|Pick',    vol: ['Assumed Capacity (Cases)', 'Required Capacity'] },
-        dock_qyy7: { sec: 'QYY7|TSO',     vol: ['Assumed Capacity (Cases)', 'Required Capacity'] }
+        pick:      { sec: 'QYY7|Pick',    vol: ['Assigned Override (Cases)', 'Assumed Assigned (Cases)'] },
+        dock_qyy7: { sec: 'QYY7|TSO',     vol: ['Assigned Override (Cases)', 'Assumed Assigned (Cases)'] }
     };
     const WP_MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11, ene: 0, abr: 3, ago: 7, dic: 11 };
     const wpClean = function(x) { return String(x || '').replace(/[\u00A0\u200B\u200C\u200D\uFEFF\u202F]/g, ' ').replace(/\s+/g, ' ').trim(); };
@@ -2162,6 +2162,9 @@
         week = wpNormWeek(week) || wpNormWeek(file) || (firstDate ? 'WK-' + ptPad(wpAmzWeek(wpParseISO(firstDate))) : 'WK');
         const plan = { week: week, file: file || '', ts: Date.now(),
             cols: cols.map(function(c) { return { date: c.date, type: c.type, key: (c.type === 'day' ? 'D' : 'N') + '_' + c.date }; }), sections: {} };
+        // Primer título vertical de sección (NVF, RC Sort…): marca dónde terminan las filas de HEADCOUNT
+        const ys = secLabels.map(function(sl) { return sl.y0 != null ? sl.y0 : sl.y; }).sort(function(a, b) { return a - b; });
+        const firstSecY = ys.length ? ys[0] : Infinity;
         let node = null, cur = []; const blocks = [];
         const flush = function() { if (cur.length && node) blocks.push({ node: node, rows: cur }); cur = []; };
         rows.forEach(function(r) {
@@ -2173,6 +2176,8 @@
                 node = /^HEADCOUNT$/i.test(lab) ? 'HEADCOUNT' : tm ? 'TOTAL_' + tm[1].toUpperCase() : lab.match(/^[A-Z]{3}\d/i)[0].toUpperCase();
                 return;
             }
+            // Sin fila "TLC1" en el PDF: al llegar a la primera sección, lo que sigue de HEADCOUNT es TLC1
+            if (node === 'HEADCOUNT' && r.y >= firstSecY - 3) { flush(); node = 'TLC1'; }
             if (!node || !lab) return;
             cur.push(r);
             if (/^Used HC$/i.test(lab) && node !== 'HEADCOUNT' && node.indexOf('TOTAL_') !== 0) flush();
@@ -2182,7 +2187,11 @@
             let name = 'Total';
             if (b.node !== 'HEADCOUNT' && b.node.indexOf('TOTAL_') !== 0) {
                 const y0 = b.rows[0].y, y1 = b.rows[b.rows.length - 1].y;
-                const inside = secLabels.filter(function(sl) { return sl.y >= y0 - 3 && sl.y <= y1 + 3; });
+                // Título vertical que se cruza con el bloque (usa su inicio y fin si vienen, si no su centro)
+                const inside = secLabels.filter(function(sl) {
+                    const a0 = sl.y0 != null ? sl.y0 : sl.y, a1 = sl.y1 != null ? sl.y1 : sl.y;
+                    return a1 >= y0 - 3 && a0 <= y1 + 3;
+                });
                 name = inside.length ? wpSecKey(inside[0].text) : 'Section ' + (bi + 1);
             }
             const nd = b.node.replace(/^TOTAL_/, '');
@@ -2191,7 +2200,21 @@
             const sec = plan.sections[key] = { node: nd, name: name, dir: WP_DIR[name] || null, rows: {}, raw: {}, daily: {} };
             b.rows.forEach(function(r) { const l = wpClean(r.label); if (r.daily) { if (!sec.daily[l]) sec.daily[l] = r.daily; } else if (!sec.rows[l]) { sec.rows[l] = r.vals; sec.raw[l] = r.raw; } });
         });
+        console.log('[OB FCLM] Plan semanal \u00B7 secciones:', Object.keys(plan.sections));
         return plan;
+    }
+
+    // ---- Une los trozos de un mismo título vertical (pdf.js puede partir "Transfer out (TSO)" en varios pedazos) ----
+    function wpJoinRot(rot) {
+        const r = rot.slice().sort(function(a, b) { return a.y0 - b.y0; }), out = [];
+        r.forEach(function(it) {
+            const last = out[out.length - 1];
+            if (last && it.y0 - last.y1 < 6) { last.y1 = Math.max(last.y1, it.y1); last.parts.push(it.t); }
+            else out.push({ y0: it.y0, y1: it.y1, parts: [it.t] });
+        });
+        // Texto girado 90° hacia arriba: el primer trozo (más abajo) es el inicio del título
+        out.forEach(function(o) { o.text = o.parts.slice().reverse().join(' ').replace(/\s+/g, ' ').trim(); o.y = (o.y0 + o.y1) / 2; delete o.parts; });
+        return out;
     }
 
     // ---- PDF (pdf.js getTextContent items) ----
@@ -2200,7 +2223,7 @@
         pages.forEach(function(p, pi) { (p.items || []).forEach(function(it) {
             const str = String(it.str || ''); if (!str.trim() || !it.transform) return;
             const a = it.transform[0], b = it.transform[1], e = it.transform[4], f = it.transform[5], off = pi * 100000, w = it.width || 0;
-            if (Math.abs(b) > Math.abs(a)) { const top = p.height - f; rot.push({ y: (b > 0 ? top - w / 2 : top + w / 2) + off, t: wpClean(str) }); return; }
+            if (Math.abs(b) > Math.abs(a)) { const top = p.height - f; const ya = (b > 0 ? top - w : top) + off, yb = (b > 0 ? top : top + w) + off; rot.push({ y: (ya + yb) / 2, y0: ya, y1: yb, t: wpClean(str) }); return; }
             const parts = str.trim().split(/\s+/), tot = str.trim().length || 1; let cx = e;
             parts.forEach(function(pt) { const pw = w * pt.length / tot; up.push({ x0: cx, x1: cx + pw, y: p.height - f + off, t: pt }); cx += pw + w / tot; });
         }); });
@@ -2229,7 +2252,7 @@
             } else placed.forEach(function(pp) { if (pp.d <= gap * 0.6 && !raw[pp.j]) { vals[pp.j] = pp.v; raw[pp.j] = pp.t; } });
             rows.push({ y: ln.y, label: lab, vals: vals, raw: raw, daily: daily, count: placed.length });
         });
-        return { rows: rows, secLabels: rot.map(function(r) { return { y: r.y, text: r.t }; }), cols: cx.map(function(c, j) { return { type: c.type, date: dates[j] }; }), week: week };
+        return { rows: rows, secLabels: wpJoinRot(rot), cols: cx.map(function(c, j) { return { type: c.type, date: dates[j] }; }), week: week };
     }
 
     // ---- Excel / CSV (matriz de celdas) ----
